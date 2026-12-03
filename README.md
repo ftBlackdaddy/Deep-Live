@@ -1,7 +1,11 @@
-<h1 align="center">Deep-Live-Cam 2.1.6</h1>
+<h1 align="center">Deep-Live-Cam</h1>
 
 <p align="center">
   Real-time face swap and video deepfake with a single click and only a single image.
+</p>
+
+<p align="center">
+  Based on <a href="https://github.com/hacksider/Deep-Live-Cam">hacksider/Deep-Live-Cam</a>.
 </p>
 
 <p align="center">

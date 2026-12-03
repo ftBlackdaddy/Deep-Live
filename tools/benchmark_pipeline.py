@@ -5,6 +5,9 @@ printing per-stage timing and effective FPS.
 """
 import os, sys, time, cv2, numpy as np, queue, threading
 
+# Run from anywhere: python tools/benchmark_pipeline.py
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 # PATH fix for cuDNN (Windows only)
 if sys.platform == "win32":
     _sp = os.path.join(sys.prefix, "Lib", "site-packages")

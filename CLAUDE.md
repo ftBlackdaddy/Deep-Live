@@ -1,0 +1,117 @@
+# Deep-Live-Cam: notes for AI assistants
+
+Real-time face swap for Windows: PySide6 UI, ONNX Runtime (CUDA), insightface.
+Version 1.0.0 line, forked from hacksider/Deep-Live-Cam and published at
+github.com/ftBlackdaddy/Deep-Live with a Windows installer and in-app updates.
+
+## Read less
+
+- Skip: `venv/ models/ media/ logs/ backup_before_redesign/ installer/build/ dist/
+  installer/wheels/ locales/` (translations) and `installer/constraints.txt` (generated).
+- `modules/ui.py` (2.9k lines) and `face_swapper.py` (1.7k) are big: use the
+  indexes below and Read with offset/limit. Line numbers drift; confirm with
+  `grep -n "# ──" modules/ui.py` or `grep -n "^def " <file>`.
+
+## Start-up and live flow
+
+`launcher.pyw` (pythonw, loading card, `logs/latest.log`, crash dialog) → `run.py`
+(ffmpeg on PATH) → `modules/core.py` `run()` (args, pre_check, processors) →
+`modules/ui.py` `init()` → `MainWindow`.
+Live: `WebcamPreviewWindow` → `_CaptureWorker` (camera) → `_ProcessingWorker`
+(calls each processor's `process_frame`) → `_VideoView` + `virtual_camera`.
+
+## File map
+
+| File | What it is |
+| --- | --- |
+| `launcher.pyw` | Windowless start: loading card, log capture, crash dialog, single-instance mutex `Local\DeepLiveCamLauncher` |
+| `run.py` | Entry point; puts bundled ffmpeg on PATH, calls `core.run()` |
+| `modules/core.py` | CLI args, pre-checks, processor loading, image/video jobs, `destroy()` |
+| `modules/globals.py` | Every runtime setting (one variable each); UI and processors read these |
+| `modules/metadata.py` | Name and version. The release script sets the version |
+| `modules/ui.py` | Main window, live preview, mapper dialogs (index below) |
+| `modules/ui_theme.py` | `COLORS` and the Qt stylesheet |
+| `modules/ui_widgets.py` | Toggle switches, setting rows, cards, face tiles, hotkey recorder, icons |
+| `modules/ui_update.py` | Update pill and dialog (Qt) |
+| `modules/updater.py` | Update check, verified download, starts installer (no Qt) |
+| `modules/face_hotkeys.py` | Face library (`face_library.json`) and global hotkeys |
+| `modules/face_analyser.py` | insightface detection: `get_one_face`, `get_many_faces`, face mapping |
+| `modules/model_downloader.py` | Model URLs/sizes (`MODEL_URLS`, `MODEL_SIZES`), `ensure_model`, buffalo_l pack |
+| `modules/no_swap_fallback.py` | What live output shows when no face is swapped |
+| `modules/virtual_camera.py` | OBS Virtual Camera output (BGR→NV12, color ranges) |
+| `modules/video_capture.py` | Camera capture (DirectShow/MSMF on Windows) |
+| `modules/utilities.py` | ffmpeg (extract frames, encode, restore audio), temp folders, file type checks |
+| `modules/gpu_processing.py` | CUDA-accelerated OpenCV helpers with CPU fallback |
+| `modules/onnx_optimize.py` | CoreML graph passes (Apple Silicon only) |
+| `modules/platform_info.py` | Platform/accelerator flags, start-up banner |
+| `modules/predicter.py` | NSFW check (opennsfw2) |
+| `modules/capturer.py`, `cluster_analysis.py` | Video frame grab; face clustering for mapping |
+| `modules/gettext.py`, `locales/` | UI translations |
+| `modules/paths.py`, `typing.py`, `__init__.py` | Path constants, type aliases, unicode-safe `cv2.imread` |
+| `modules/processors/frame/core.py` | Loads frame processors, runs them over frames (threads) |
+| `modules/processors/frame/face_swapper.py` | inswapper swap, paste-back, masks (index below) |
+| `modules/processors/frame/face_occluder.py` | Occlusion masks (xseg_1 + bisenet): hands, mics, real mouth |
+| `modules/processors/frame/face_enhancer*.py`, `_onnx_enhancer.py` | GFPGAN / GPEN-256 / GPEN-512 enhancers (ONNX) |
+| `installer/DeepLiveCam.iss` | Inno Setup script: files, shortcuts, update mode, uninstall. Never change `AppId` |
+| `installer/setup_runtime.py` | Runs at install: venv, pip (progress protocol `@@STEP/@@DETAIL/@@PCT/@@ERROR`), ffmpeg, models. ASCII output only |
+| `installer/build.ps1` | Downloads pinned Python, compiles the installer |
+| `installer/requirements-windows.txt` | `requirements.txt` + onnxruntime-gpu |
+| `installer/make_artwork.py`, `installer/assets/` | Wizard images |
+| `tools/release.ps1` | Publishes a release (see RELEASING.md) |
+| `tools/benchmark_pipeline.py` | Webcam pipeline timing, no UI |
+| `tests/` | unittest suites, one file per area |
+
+## modules/ui.py index (approximate lines)
+
+- 128 constants · 258 `save_switch_states`/`load_switch_states` (settings persistence) · 345 status bridge
+- 587 `MainWindow`: 642 `_build_header` (update pill, live pill) · 745 faces panel ·
+  840 `_build_settings_panel` → 936 `_build_live_page`, 1038 `_build_enhance_page`,
+  1137 `_build_file_page`, 1185 `_build_hotkeys_page` · 1276 active face · 1343 face
+  library actions · 1441 hotkeys · 1529 live state · 1553 docked live preview ·
+  1626 settings handlers (`_on_*`) · 1888 `closeEvent`
+- 1911 `PreviewWindow` (image/video scrub) · 1969 `_CaptureWorker` · 2006 `_ProcessingWorker`
+  · 2223 `_VideoView` · 2301 `WebcamPreviewWindow`
+- 2517 `MapperDialog` · 2610 `LiveMapperDialog` · 2783 `init()` · 2830 `_apply_theme`
+
+## face_swapper.py index (approximate lines)
+
+193 `pre_check` · 237 `get_face_swapper` · 406 `_run_swap` · 529 `_fast_paste_back` ·
+607 `swap_face` · 721 `get_faces_optimized` · 757 `apply_post_processing` ·
+845 `process_frame` · 882 `process_frame_v2` (mapped faces) · 1011 `process_frames` ·
+1128 `process_image` · 1189 `process_video` · 1211 `create_lower_mouth_mask` ·
+1402 `apply_mouth_area` · 1504 `create_face_mask` · 1600 `apply_color_transfer`
+
+## Where common edits go
+
+- **New setting:** variable in `globals.py` → row in the matching `_build_*_page`
+  (`self._switch(...)`) → save/load in `save_switch_states`/`load_switch_states` →
+  read it in the processor.
+- **Look and feel:** colors and QSS in `ui_theme.py`; widgets in `ui_widgets.py`.
+- **Swap quality, blending, mouth mask:** `face_swapper.py`. Occlusion: `face_occluder.py`.
+- **New model:** add URL and size in `model_downloader.py`. To ship it with the
+  installer, also add it to `download_models()` in `installer/setup_runtime.py`.
+- **Dependencies:** `requirements.txt`; the next release re-pins `installer/constraints.txt`.
+  Source-only packages need a wheel in `installer/wheels/`.
+- **Installer files/shortcuts/uninstall:** `DeepLiveCam.iss`. Install-time steps: `setup_runtime.py`.
+
+## Commands (PowerShell, repo root)
+
+```powershell
+venv\Scripts\python run.py                      # dev app with console output
+$env:QT_QPA_PLATFORM='offscreen'; venv\Scripts\python -m unittest discover -s tests
+venv\Scripts\python -m compileall -q run.py launcher.pyw modules installer tools
+.\installer\build.ps1 -Version 1.0.0 -BuildDir D:\DeepLiveCam-build -OutDir D:\DeepLiveCam-build\dist
+```
+
+- Tests pass when the last line is `OK`. `test_launcher` can crash Python at exit
+  after passing; ignore the exit code. `tests/` has no `__init__.py`: use `-s tests` only.
+- Lint: ruff, rules in `pyproject.toml` (CI: `.github/workflows/ruff.yml`).
+- Release: `/release 1.0.1` in Claude Code, or `tools\release.ps1` (RELEASING.md).
+
+## Rules
+
+- UI stays Qt/PySide6. No Electron or web views: the owner wants low memory use.
+- Chin/jaw stays stock: no `jaw_room`, no chin warp.
+- Don't edit `version` in `metadata.py` by hand; `tools/release.ps1` sets it to match tag `v<version>`.
+- Build output goes to `D:\DeepLiveCam-build`; C: has little free space.
+- Never commit `face_library.json`, `switch_states.json`, logs, models or `*.bat` (all gitignored).

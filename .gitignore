@@ -28,7 +28,8 @@ switch_states.json
 /models/*
 !/models/instructions.txt
 install.bat
-/.claude
+/.claude/*
+!/.claude/commands/
 *.bat
 face_library.json
 face_library.json.tmp

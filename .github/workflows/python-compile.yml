@@ -14,4 +14,4 @@ jobs:
         with:
           python-version: "3.11"
       - name: Compile Python sources
-        run: python -m compileall -q run.py tkinter_fix.py modules
+        run: python -m compileall -q run.py launcher.pyw modules installer tools
