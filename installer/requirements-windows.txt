@@ -1,0 +1,5 @@
+# Everything the Windows installer puts in the app's virtual environment.
+# Versions are pinned by constraints.txt next to this file.
+-r ../requirements.txt
+# CUDA and cuDNN runtime libraries as pip packages (no CUDA toolkit needed).
+onnxruntime-gpu[cuda,cudnn]==1.26.0
