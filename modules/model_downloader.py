@@ -1,6 +1,8 @@
+import http.client
 import os
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Optional
@@ -43,6 +45,10 @@ _LOCKS_GUARD = threading.Lock()
 
 CHUNK_SIZE = 1024 * 256
 
+# Each retry resumes the partial file, so a flaky connection still finishes.
+DOWNLOAD_ATTEMPTS = 6
+RETRY_WAITS = (2, 5, 10, 20, 30)  # seconds before attempts 2, 3, ...
+
 
 def _ssl_context() -> ssl.SSLContext:
     """TLS context for model downloads.
@@ -81,6 +87,22 @@ def is_present(name: str, dest_dir: Optional[str] = None) -> bool:
     return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _finalise(name: str, partial: str, target: str) -> bool:
+    try:
+        os.replace(partial, target)
+    except OSError as error:
+        print(f"[DLC.MODELS] Could not finalise {name}: {error}")
+        return False
+    return True
+
+
 def _download(
     name: str,
     url: str,
@@ -88,9 +110,16 @@ def _download(
     size: Optional[int],
     progress: Optional[ProgressCallback] = None,
 ) -> bool:
+    """One download attempt. A cut-off download stays in ``<target>.part`` and
+    the next attempt resumes it, so ``ensure_model`` can simply retry."""
     os.makedirs(os.path.dirname(target) or MODELS_DIR, exist_ok=True)
     partial = target + ".part"
     resume_from = os.path.getsize(partial) if os.path.isfile(partial) else 0
+    if size is not None and resume_from > size:
+        _remove(partial)
+        resume_from = 0
+    if size is not None and resume_from == size:
+        return _finalise(name, partial, target)
 
     headers = {"User-Agent": "Deep-Live-Cam"}
     if resume_from:
@@ -101,14 +130,11 @@ def _download(
         response = urllib.request.urlopen(request, context=_ssl_context(), timeout=60)
     except urllib.error.HTTPError as error:
         if resume_from and error.code in (416, 501):
-            try:
-                os.remove(partial)
-            except OSError:
-                pass
+            _remove(partial)
             return _download(name, url, target, size, progress)
         print(f"[DLC.MODELS] Failed to download {name}: HTTP {error.code}")
         return False
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         print(f"[DLC.MODELS] Failed to download {name}: {error}")
         return False
 
@@ -139,25 +165,21 @@ def _download(
                         done += len(buffer)
                         if progress is not None:
                             progress(done, total)
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             print(f"[DLC.MODELS] Download of {name} interrupted: {error}")
             return False
 
+    # A dropped connection ends the read loop without an error (http.client
+    # just returns b""), so a short file means "interrupted": keep it to resume.
     downloaded = os.path.getsize(partial)
-    if size is not None and downloaded != size:
+    if size is not None and downloaded < size:
+        print(f"[DLC.MODELS] Download of {name} stopped at {downloaded} of {size} bytes.")
+        return False
+    if size is not None and downloaded > size:
         print(f"[DLC.MODELS] {name} is {downloaded} bytes, expected {size}. Discarding.")
-        try:
-            os.remove(partial)
-        except OSError:
-            pass
+        _remove(partial)
         return False
-
-    try:
-        os.replace(partial, target)
-    except OSError as error:
-        print(f"[DLC.MODELS] Could not finalise {name}: {error}")
-        return False
-    return True
+    return _finalise(name, partial, target)
 
 
 def ensure_model(
@@ -174,8 +196,13 @@ def ensure_model(
             return target
         if not quiet:
             print(f"[DLC.MODELS] {name} not found in models folder, downloading...")
-        if _download(name, resolve_url(name), target, expected_size(name), progress):
-            return target
+        for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+            if _download(name, resolve_url(name), target, expected_size(name), progress):
+                return target
+            if attempt < DOWNLOAD_ATTEMPTS:
+                wait = RETRY_WAITS[min(attempt, len(RETRY_WAITS)) - 1]
+                print(f"[DLC.MODELS] Retrying {name} in {wait}s (attempt {attempt + 1} of {DOWNLOAD_ATTEMPTS})")
+                time.sleep(wait)
     return None
 
 
