@@ -1,7 +1,7 @@
 # Exact package versions the Windows installer uses (pip -c). Generated from
 # the tested dev venv by tools/release.ps1 -RefreshConstraints; edit with care.
 absl-py==2.5.1
-albucore==0.0.24
+albucore==0.3.13
 albumentations==2.0.8
 annotated-types==0.8.0
 beautifulsoup4==4.15.0
