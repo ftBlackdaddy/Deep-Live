@@ -19,4 +19,4 @@ protobuf>=6.33.5,<8
 pygrabber; sys_platform == 'win32'
 pyvirtualcam; sys_platform == 'win32'
 # cuDNN 9.28 fails on RTX 50-series with onnxruntime-gpu 1.26 (silent CPU fallback)
-nvidia-cudnn-cu12==9.10.2.21; sys_platform == 'win32'
+nvidia-cudnn-cu12==9.28.1.4; sys_platform == 'win32'
