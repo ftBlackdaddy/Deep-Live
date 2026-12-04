@@ -70,28 +70,35 @@ def run_inference(session: onnxruntime.InferenceSession,
     path for non-CUDA providers or if binding fails.
     """
     if "CUDAExecutionProvider" in session.get_providers():
-        try:
-            io_binding = session.io_binding()
+        # Never overlap a CUDA graph recording (modules/cuda_graph.py).
+        from modules.cuda_graph import GPU_LOCK
 
-            # Input: numpy → GPU
-            ort_input = onnxruntime.OrtValue.ortvalue_from_numpy(
-                input_tensor, "cuda", 0,
-            )
-            io_binding.bind_ortvalue_input(input_name, ort_input)
-
-            # Output: allocate on GPU (avoids a CPU-side allocation)
-            output_name = session.get_outputs()[0].name
-            io_binding.bind_output(output_name, "cuda", 0)
-
-            session.run_with_iobinding(io_binding)
-
-            return io_binding.get_outputs()[0].numpy()
-        except Exception:
-            # Fall back to standard path (e.g. ORT version mismatch,
-            # unsupported op, or VRAM pressure)
-            pass
-
+        with GPU_LOCK.shared():
+            return _run_cuda(session, input_name, input_tensor)
     return session.run(None, {input_name: input_tensor})[0]
+
+
+def _run_cuda(session, input_name: str, input_tensor: "np.ndarray") -> "np.ndarray":
+    try:
+        io_binding = session.io_binding()
+
+        # Input: numpy → GPU
+        ort_input = onnxruntime.OrtValue.ortvalue_from_numpy(
+            input_tensor, "cuda", 0,
+        )
+        io_binding.bind_ortvalue_input(input_name, ort_input)
+
+        # Output: allocate on GPU (avoids a CPU-side allocation)
+        output_name = session.get_outputs()[0].name
+        io_binding.bind_output(output_name, "cuda", 0)
+
+        session.run_with_iobinding(io_binding)
+
+        return io_binding.get_outputs()[0].numpy()
+    except Exception:
+        # Fall back to standard path (e.g. ORT version mismatch,
+        # unsupported op, or VRAM pressure)
+        return session.run(None, {input_name: input_tensor})[0]
 
 
 def create_onnx_session(model_path: str) -> onnxruntime.InferenceSession:
@@ -120,10 +127,18 @@ def create_onnx_session(model_path: str) -> onnxruntime.InferenceSession:
     session_options.graph_optimization_level = (
         onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
     )
-    session = onnxruntime.InferenceSession(
+    from modules.cuda_graph import GPU_LOCK, cuda_selected
+
+    if cuda_selected(providers):
+        # Loading allocates GPU memory: keep it clear of a CUDA graph
+        # recording on another thread (modules/cuda_graph.py).
+        with GPU_LOCK.exclusive():
+            return onnxruntime.InferenceSession(
+                model_path, sess_options=session_options, providers=providers,
+            )
+    return onnxruntime.InferenceSession(
         model_path, sess_options=session_options, providers=providers,
     )
-    return session
 
 
 def warmup_session(session: onnxruntime.InferenceSession) -> None:
@@ -136,7 +151,10 @@ def warmup_session(session: onnxruntime.InferenceSession) -> None:
             )
             for inp in session.get_inputs()
         }
-        session.run(None, input_feed)
+        from modules.cuda_graph import GPU_LOCK
+
+        with GPU_LOCK.shared():
+            session.run(None, input_feed)
     except Exception as e:
         print(f"ONNX enhancer warmup skipped (non-fatal): {e}")
 

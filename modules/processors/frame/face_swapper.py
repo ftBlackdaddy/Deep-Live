@@ -7,7 +7,7 @@ import numpy as np
 import platform
 import modules.globals
 import modules.processors.frame.core
-from modules import imread_unicode, imwrite_unicode
+from modules import cuda_graph, imread_unicode, imwrite_unicode
 from modules.core import update_status
 from modules.face_analyser import get_one_face, get_many_faces, default_source_face
 from modules.typing import Face, Frame
@@ -287,16 +287,16 @@ def get_face_swapper() -> Any:
                         providers_config.append(OPENVINO_PROVIDER_CONFIG)
                     else:
                         providers_config.append(p)
-                FACE_SWAPPER = insightface.model_zoo.get_model(
-                    model_path,
-                    providers=providers_config,
-                )
-                # Set up CUDA graph session for faster inference
-                if _HAS_TORCH_CUDA and any(
-                    p == "CUDAExecutionProvider" or
-                    (isinstance(p, tuple) and p[0] == "CUDAExecutionProvider")
-                    for p in providers_config
-                ):
+                # Loading allocates GPU memory: keep it clear of a CUDA graph
+                # recording on another thread (modules/cuda_graph.py).
+                with cuda_graph.GPU_LOCK.exclusive():
+                    FACE_SWAPPER = insightface.model_zoo.get_model(
+                        model_path,
+                        providers=providers_config,
+                    )
+                # Replay the swap model as one CUDA graph (modules/cuda_graph.py).
+                # ONNX Runtime does this on its own; torch isn't needed.
+                if cuda_graph.cuda_selected(providers_config):
                     _init_cuda_graph_session(model_path, FACE_SWAPPER)
                 update_status("Face swapper model loaded successfully.", NAME)
             except Exception as e:
@@ -414,6 +414,8 @@ def _run_swap(face_swapper: Any, frame: Frame, M: np.ndarray, source_face: Face)
     latent = source_face.normed_embedding.reshape((1, -1))
     latent = np.dot(latent, face_swapper.emap)
     latent /= np.linalg.norm(latent)
+    # float32 like the model input; the CUDA graph only replays exact types.
+    latent = latent.astype(np.float32, copy=False)
     pred = face_swapper.session.run(
         face_swapper.output_names,
         {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent},
@@ -421,109 +423,34 @@ def _run_swap(face_swapper: Any, frame: Frame, M: np.ndarray, source_face: Face)
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     return np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
 
-# CUDA graph swap session cache
-_cuda_graph_session = {
-    'session': None,
-    'io_binding': None,
-    'ort_input': None,
-    'ort_latent': None,
-    'recorded': False,
-}
-# Serializes CUDA-graph replay. The io_binding + ort_input/ort_latent are
-# shared across threads and run_with_iobinding mutates GPU-side buffers;
-# concurrent calls would produce wrong output.
-_cuda_graph_lock = threading.Lock()
+def _init_cuda_graph_session(model_path: str, swapper) -> None:
+    """Replay the swap model as a CUDA graph (inswapper's inputs are always
+    1x3x128x128 + 1x512). With a game in front this took the swap from
+    37 ms to 29 ms; see modules/cuda_graph.py.
 
+    On success the plain session insightface made is released, so the model
+    isn't in GPU memory twice. It is rebuilt only if a replay ever fails."""
+    if isinstance(swapper.session, cuda_graph.SessionAdapter):
+        return
+    width, height = swapper.input_size
+    # A unit-length latent, as live use passes: an all-zero one makes the
+    # fp16 model produce NaN while it warms up.
+    feeds = {
+        swapper.input_names[0]: np.zeros((1, 3, height, width), dtype=np.float32),
+        swapper.input_names[1]: np.full((1, 512), 512 ** -0.5, dtype=np.float32),
+    }
+    graph = cuda_graph.create(model_path, feeds, label="swap model")
+    if graph is None:
+        swapper.session = cuda_graph.LockedSession(swapper.session)
+        return
+    plain_providers = swapper.session.get_providers()
 
-class _CudaGraphSessionAdapter:
-    """Drop-in wrapper around an ONNX Runtime session.
+    def make_plain():
+        import onnxruntime as ort
+        return ort.InferenceSession(model_path, providers=plain_providers)
 
-    Routes ``.run()`` through CUDA graph replay when a recorded graph is
-    available, and transparently proxies every other attribute to the
-    underlying session so insightface's INSwapper sees an unchanged API.
-    """
-
-    def __init__(self, underlying):
-        # Use object.__setattr__ to bypass our own __setattr__.
-        object.__setattr__(self, "_underlying", underlying)
-
-    def run(self, output_names, input_dict, **kwargs):
-        if _cuda_graph_session['recorded']:
-            try:
-                keys = list(input_dict.keys())
-                blob = input_dict[keys[0]]
-                latent = input_dict[keys[1]]
-                return [_cuda_graph_swap_inference(blob, latent)]
-            except Exception:
-                pass
-        return self._underlying.run(output_names, input_dict, **kwargs)
-
-    def __getattr__(self, name):
-        return getattr(self._underlying, name)
-
-    def __setattr__(self, name, value):
-        setattr(self._underlying, name, value)
-
-
-def _init_cuda_graph_session(model_path: str, swapper):
-    """Create a CUDA-graph-enabled ONNX session for the swap model.
-
-    CUDA graphs record the GPU kernel launch sequence once, then replay it
-    with near-zero CPU overhead on subsequent runs.  Requires static input
-    shapes (inswapper is always 1x3x128x128 + 1x512).
-    """
-    import onnxruntime as ort
-    try:
-        providers = [('CUDAExecutionProvider', {'enable_cuda_graph': '1'})]
-        sess = ort.InferenceSession(model_path, providers=providers)
-
-        # Pre-allocate GPU buffers with correct shapes
-        inp_shape = (1, 3, swapper.input_size[1], swapper.input_size[0])
-        latent_shape = (1, 512)
-        dummy_inp = np.zeros(inp_shape, dtype=np.float32)
-        dummy_lat = np.zeros(latent_shape, dtype=np.float32)
-
-        ort_input = ort.OrtValue.ortvalue_from_numpy(dummy_inp, 'cuda', 0)
-        ort_latent = ort.OrtValue.ortvalue_from_numpy(dummy_lat, 'cuda', 0)
-
-        io = sess.io_binding()
-        io.bind_ortvalue_input(swapper.input_names[0], ort_input)
-        io.bind_ortvalue_input(swapper.input_names[1], ort_latent)
-        io.bind_output(swapper.output_names[0], 'cuda', 0)
-
-        # First run records the CUDA graph
-        sess.run_with_iobinding(io)
-
-        _cuda_graph_session['session'] = sess
-        _cuda_graph_session['io_binding'] = io
-        _cuda_graph_session['ort_input'] = ort_input
-        _cuda_graph_session['ort_latent'] = ort_latent
-        _cuda_graph_session['recorded'] = True
-
-        # Wrap swapper.session in an adapter instead of rebinding
-        # session.run. insightface's INSwapper.get() reads .run via the
-        # session attribute, so either works; the adapter survives any
-        # later attribute reads on the session and keeps the original
-        # session object untouched.
-        if not isinstance(swapper.session, _CudaGraphSessionAdapter):
-            swapper.session = _CudaGraphSessionAdapter(swapper.session)
-
-        import sys
-        print(f"[{NAME}] CUDA graph session initialized (swap model)")
-        sys.stdout.flush()
-    except Exception as e:
-        print(f"[{NAME}] CUDA graph init failed, using standard session: {e}")
-        _cuda_graph_session['recorded'] = False
-
-
-def _cuda_graph_swap_inference(blob: np.ndarray, latent: np.ndarray) -> np.ndarray:
-    """Run swap model via CUDA graph replay — minimal CPU overhead."""
-    cg = _cuda_graph_session
-    with _cuda_graph_lock:
-        cg['ort_input'].update_inplace(blob)
-        cg['ort_latent'].update_inplace(latent)
-        cg['session'].run_with_iobinding(cg['io_binding'])
-        return cg['io_binding'].get_outputs()[0].numpy()
+    swapper.session = cuda_graph.SessionAdapter(graph, make_underlying=make_plain)
+    print(f"[{NAME}] Swap model runs as a CUDA graph", flush=True)
 
 
 def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, M: np.ndarray,

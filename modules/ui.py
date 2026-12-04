@@ -88,6 +88,7 @@ from modules.gettext import LanguageManager
 from modules.gpu_processing import gpu_cvt_color, gpu_flip, gpu_resize
 from modules.processors.frame.core import get_frame_processors_modules
 from modules import process_priority
+from modules.process_priority import LoadMonitor
 from modules.ui_theme import COLORS, FONT_FAMILIES, build_stylesheet
 from modules.ui_update import UpdateController
 from modules.ui_widgets import (
@@ -1040,8 +1041,9 @@ class MainWindow(QMainWindow):
             "While live, Windows is asked to run the face swap's graphics "
             "card work at high priority, the CPU priority is raised to "
             "above normal, and background power throttling is turned off. "
-            "A game running at the same time may lose a few FPS. Takes "
-            "effect immediately.",
+            "When a game still makes live slower than the camera, the "
+            "occlusion masks refresh on alternate frames. Capping the game's "
+            "frame rate helps most. Takes effect immediately.",
             on_change=self._on_priority_boost_toggled,
         )
         v.addWidget(performance)
@@ -2055,6 +2057,11 @@ class _ProcessingWorker(QThread):
         det_interval = max(1, round(self._fps * 0.08))
         vcam = None  # opened lazily; the toggle can change while live
         no_swap_guard = NoSwapGuard(self._fps)
+        # "Stay fast while gaming": notices when a game holding the GPU makes
+        # frames slower than the camera, so the masks can lighten up.
+        load_monitor = LoadMonitor(self._fps)
+        modules.globals.live_gpu_busy = False
+        told_busy = False  # the "cap your game's frame rate" tip, once per session
 
         while not self._stop.is_set():
             try:
@@ -2068,6 +2075,7 @@ class _ProcessingWorker(QThread):
                     frame = self._cq.get_nowait()
             except queue.Empty:
                 pass
+            frame_started = time.perf_counter()
 
             swapped = False  # did a face swap actually land on this frame?
             temp_frame = frame
@@ -2234,6 +2242,30 @@ class _ProcessingWorker(QThread):
             # FPS is shown in the preview's LIVE badge (see _VideoView), not
             # burned into the frame, so it can't cover the badge or the face.
 
+            if modules.globals.priority_boost:
+                busy = load_monitor.update(time.perf_counter() - frame_started)
+            else:
+                busy = False
+                load_monitor.reset()
+            if busy != modules.globals.live_gpu_busy:
+                modules.globals.live_gpu_busy = busy
+                if busy:
+                    print(
+                        "[webcam] Frames are slower than the camera (is a game "
+                        "using the graphics card?): occlusion masks now refresh "
+                        "on alternate frames",
+                        flush=True,
+                    )
+                    if not told_busy:
+                        told_busy = True
+                        update_status(
+                            "Live is slower than your camera. If a game is running, "
+                            "cap its frame rate (for example to your monitor's refresh "
+                            "rate) so the graphics card has room for the face swap."
+                        )
+                else:
+                    print("[webcam] Keeping up again: masks refresh every frame", flush=True)
+
             try:
                 self._pq.put_nowait(temp_frame)
             except queue.Full:
@@ -2246,6 +2278,7 @@ class _ProcessingWorker(QThread):
                 except queue.Full:
                     pass
 
+        modules.globals.live_gpu_busy = False
         if vcam is not None:
             vcam.close()
 

@@ -7,7 +7,9 @@ normal webcam), can be bound to a keyboard shortcut.
 On Windows the shortcuts are registered with the Win32 RegisterHotKey API, so
 they fire while another app (OBS, Discord, a game) has focus. That needs no
 extra package: a small background thread owns the registrations and runs a
-message loop. Elsewhere the UI falls back to in-app Qt shortcuts.
+message loop. Some games stop RegisterHotKey from working while they have
+focus, so that thread also polls the bound keys (see PressTracker).
+Elsewhere the UI falls back to in-app Qt shortcuts.
 
 Hotkeys are stored as readable text such as "Ctrl+Alt+1". Modifiers come
 first in a fixed order (Ctrl, Alt, Shift, Win), then exactly one key name from
@@ -354,15 +356,87 @@ def _default_name(path: str) -> str:
 
 # ─── Windows global hotkeys ──────────────────────────────────────────────
 
+# RegisterHotKey modifier flag -> the virtual keys that count as it.
+_MOD_KEYS = {
+    0x0002: (0x11,),        # Ctrl  (VK_CONTROL: either side)
+    0x0001: (0x12,),        # Alt   (VK_MENU)
+    0x0004: (0x10,),        # Shift (VK_SHIFT)
+    0x0008: (0x5B, 0x5C),   # Win   (VK_LWIN, VK_RWIN)
+}
+
+
+def combo_down(flags: int, vk: int, is_down: Callable[[int], bool]) -> bool:
+    """True while exactly this combination is held: the key, every modifier
+    in ``flags``, and no other modifier (RegisterHotKey's rule too)."""
+    if not is_down(vk):
+        return False
+    for flag, keys in _MOD_KEYS.items():
+        if any(is_down(k) for k in keys) != bool(flags & flag):
+            return False
+    return True
+
+
+class PressTracker:
+    """Turns two ways of noticing a hotkey into one trigger per press.
+
+    WM_HOTKEY is the normal way. Polling the key state is the backup for
+    games that stop Windows from delivering WM_HOTKEY while they have focus
+    (many do during a match, through raw keyboard input). A press seen by
+    polling waits ``GRACE`` seconds for its WM_HOTKEY, so a press that gets
+    both still fires once; a press nothing else reports fires from polling.
+    A press ends when polling sees the keys released."""
+
+    GRACE = 0.04
+
+    def __init__(self, clock: Callable[[], float] = None) -> None:
+        import time
+
+        self._clock = clock or time.monotonic
+        self._held: Dict[str, bool] = {}
+        self._first_seen: Dict[str, float] = {}
+
+    def on_message(self, action: str) -> bool:
+        """WM_HOTKEY arrived. Returns True if the action should fire."""
+        self._first_seen.pop(action, None)
+        if self._held.get(action):
+            return False
+        self._held[action] = True
+        return True
+
+    def on_poll(self, action: str, down: bool) -> bool:
+        """The polled state of the action's keys. True means fire now."""
+        if not down:
+            self._held.pop(action, None)
+            self._first_seen.pop(action, None)
+            return False
+        if self._held.get(action):
+            return False
+        now = self._clock()
+        first = self._first_seen.setdefault(action, now)
+        if now - first < self.GRACE:
+            return False
+        self._first_seen.pop(action, None)
+        self._held[action] = True
+        return True
+
+    def forget(self) -> None:
+        self._held.clear()
+        self._first_seen.clear()
+
 
 class Win32GlobalHotkeys:
     """System-wide hotkeys through RegisterHotKey, on a private thread.
 
     RegisterHotKey posts WM_HOTKEY to the thread that registered the key, so
-    one daemon thread registers everything and runs a GetMessage loop. Other
+    one daemon thread registers everything and runs a message loop. Other
     threads ask it to re-register by posting a private message and waiting
     for the result. `on_trigger(action)` runs on that thread: keep it cheap
     (the UI just emits a Qt signal from it).
+
+    Some full-screen games keep WM_HOTKEY from arriving while they have
+    focus. So the same thread also checks the registered combinations'
+    key state every ``_POLL_MS`` (GetAsyncKeyState, as OBS does for its
+    hotkeys) and PressTracker makes sure each press fires only once.
     """
 
     _WM_HOTKEY = 0x0312
@@ -370,6 +444,10 @@ class Win32GlobalHotkeys:
     _WM_REBIND = 0x0400 + 0x2D1  # WM_USER + private offset
     _MOD_NOREPEAT = 0x4000
     _ERROR_HOTKEY_ALREADY_REGISTERED = 1409
+    _PM_REMOVE = 0x0001
+    _QS_ALLINPUT = 0x04FF
+    _INFINITE = 0xFFFFFFFF
+    _POLL_MS = 15
 
     def __init__(self, on_trigger: Callable[[str], None]):
         import ctypes
@@ -390,6 +468,12 @@ class Win32GlobalHotkeys:
         u.PeekMessageW.restype = wintypes.BOOL
         u.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostThreadMessageW.restype = wintypes.BOOL
+        u.MsgWaitForMultipleObjects.argtypes = [
+            wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, wintypes.DWORD,
+        ]
+        u.MsgWaitForMultipleObjects.restype = wintypes.DWORD
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
         self._kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
         self._on_trigger = on_trigger
@@ -401,6 +485,9 @@ class Win32GlobalHotkeys:
         self._pending: Dict[str, str] = {}
         self._result: Dict[str, str] = {}
         self._registered: Dict[int, str] = {}
+        # action -> (modifier flags, virtual key), for the registered ones.
+        self._codes: Dict[str, Tuple[int, int]] = {}
+        self._presses = PressTracker()
         self._bindings: Dict[str, str] = {}
         self._suspended = False
 
@@ -455,18 +542,43 @@ class Win32GlobalHotkeys:
         u.PeekMessageW(ctypes.byref(msg), None, 0x0400, 0x0400, 0)
         self._ready.set()
         try:
-            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message == self._WM_HOTKEY:
-                    action = self._registered.get(int(msg.wParam))
-                    if action:
-                        try:
-                            self._on_trigger(action)
-                        except Exception as error:  # never kill the loop
-                            print(f"[hotkeys] handler failed: {error}")
-                elif msg.message == self._WM_REBIND:
-                    self._rebind()
+            while True:
+                # Sleep until a message arrives, or until the next key poll
+                # while any hotkey is registered.
+                timeout = self._POLL_MS if self._codes else self._INFINITE
+                u.MsgWaitForMultipleObjects(0, None, False, timeout, self._QS_ALLINPUT)
+                quit_requested = False
+                while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, self._PM_REMOVE):
+                    if msg.message == self._WM_QUIT:
+                        quit_requested = True
+                        break
+                    if msg.message == self._WM_HOTKEY:
+                        action = self._registered.get(int(msg.wParam))
+                        if action and self._presses.on_message(action):
+                            self._fire(action)
+                    elif msg.message == self._WM_REBIND:
+                        self._rebind()
+                if quit_requested:
+                    break
+                if self._codes:
+                    self._poll()
         finally:
             self._unregister_all()
+
+    def _fire(self, action: str) -> None:
+        try:
+            self._on_trigger(action)
+        except Exception as error:  # never kill the loop
+            print(f"[hotkeys] handler failed: {error}")
+
+    def _key_down(self, vk: int) -> bool:
+        return bool(self._user32.GetAsyncKeyState(vk) & 0x8000)
+
+    def _poll(self) -> None:
+        """The backup for games that swallow WM_HOTKEY (see PressTracker)."""
+        for action, (flags, vk) in list(self._codes.items()):
+            if self._presses.on_poll(action, combo_down(flags, vk, self._key_down)):
+                self._fire(action)
 
     def _rebind(self) -> None:
         with self._lock:
@@ -482,6 +594,7 @@ class Win32GlobalHotkeys:
             flags, vk = codes
             if self._user32.RegisterHotKey(None, next_id, flags | self._MOD_NOREPEAT, vk):
                 self._registered[next_id] = action
+                self._codes[action] = (flags, vk)
                 next_id += 1
             else:
                 code = self._ctypes.get_last_error()
@@ -496,6 +609,8 @@ class Win32GlobalHotkeys:
         for hotkey_id in list(self._registered):
             self._user32.UnregisterHotKey(None, hotkey_id)
         self._registered.clear()
+        self._codes.clear()
+        self._presses.forget()
 
 
 def global_hotkeys_supported() -> bool:

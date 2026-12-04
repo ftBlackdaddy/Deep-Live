@@ -59,8 +59,13 @@ camera_name: str | None = None
 # Measured live output rate, written by the processing worker (UI reads it).
 live_fps: float = 0.0
 # "Stay fast while gaming": while live, raise this process's GPU and CPU
-# priority and opt out of power throttling (modules/process_priority.py).
+# priority and opt out of power throttling (modules/process_priority.py),
+# and lighten the mask work when a game holds the GPU (live_gpu_busy).
 priority_boost: bool = True
+# Written by the live worker: True while frames take longer than the camera
+# interval with priority_boost on. The occlusion masks then refresh on
+# alternate frames (face_occluder.py).
+live_gpu_busy: bool = False
 
 # System Configuration
 max_memory: int | None = None        # Memory limit in GB? (Needs clarification)

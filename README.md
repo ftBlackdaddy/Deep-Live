@@ -29,18 +29,26 @@ Maintainers: [RELEASING.md](RELEASING.md) explains how to publish an update.
 
 ### If live mode slows down while you game
 
-A game in the foreground takes the graphics card first, which can cut the live
-frame rate. **Live > Performance > Stay fast while gaming** (on by default)
-asks Windows to give live mode priority on the graphics card and CPU. The game
-may lose a few FPS in exchange. If live mode is still slow:
+A game with no frame-rate cap uses all of the graphics card while it has
+focus, and Windows then gives live mode only about a quarter of it. (Alt-tab
+out and the game throttles itself, which is why live mode speeds up again.)
+The live models run as CUDA graphs, which loses much less time to the game,
+and with **Live > Performance > Stay fast while gaming** (on by default) the
+occlusion masks refresh on alternate frames while live can't keep up. Measured
+with Rainbow Six Siege uncapped in front: about 17 FPS, up from 10-14. To get
+the full 30:
 
-- **Cap the game's frame rate** with its in-game limiter or the NVIDIA Control
-  Panel's *Max Frame Rate*. An uncapped game uses all of the graphics card;
-  this helps the most.
+- **Cap the game's frame rate**, for example to your monitor's refresh rate,
+  with its in-game frame rate limit or the NVIDIA Control Panel's
+  *Max Frame Rate*. This helps the most: the
+  graphics card then has time left over for the face swap.
 - Try turning on **Hardware-accelerated GPU scheduling** (Windows Settings >
   System > Display > Graphics), then restart. Turn it back off if it's worse.
 - Lighten the live load: camera resolution 1280 x 720 instead of 1920 x 1080,
   detection size 320, or *Real mouth* off.
+
+Face hotkeys work while a game has focus, including games that block normal
+Windows hotkeys during a match.
 
 ##  Disclaimer
 

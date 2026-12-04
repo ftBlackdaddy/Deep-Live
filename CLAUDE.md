@@ -21,7 +21,11 @@ Live: `WebcamPreviewWindow` → `_CaptureWorker` (camera) → `_ProcessingWorker
 (calls each processor's `process_frame`) → `_VideoView` + `virtual_camera`.
 Going live boosts the process (`process_priority.enable()`: GPU/CPU priority,
 no power throttling) when Live > Performance > "Stay fast while gaming" is on;
-the switch and stopping live call `disable()`.
+the switch and stopping live call `disable()`. Measured: the GPU priority class
+(even REALTIME) does nothing for CUDA with HAGS off; an uncapped game in front
+leaves us ~25% of the GPU. What helps is less GPU work: CUDA graphs, and masks
+on alternate frames while `live_gpu_busy`. Hotkeys poll key state as a backup
+for games that block RegisterHotKey (`PressTracker`).
 
 ## File map
 
@@ -43,7 +47,8 @@ the switch and stopping live call `disable()`.
 | `modules/no_swap_fallback.py` | What live output shows when no face is swapped |
 | `modules/virtual_camera.py` | OBS Virtual Camera output (BGR→NV12, color ranges) |
 | `modules/video_capture.py` | Camera capture (DirectShow/MSMF on Windows) |
-| `modules/process_priority.py` | Live-mode boost so games don't slow it down: GPU scheduling priority (D3DKMT), CPU above normal, power throttling off; restores on disable (no Qt) |
+| `modules/process_priority.py` | Live-mode boost so games don't slow it down: GPU scheduling priority (D3DKMT), CPU above normal, power throttling off; restores on disable. `LoadMonitor` sets `live_gpu_busy` when frames lag the camera (no Qt) |
+| `modules/cuda_graph.py` | Swap, detector, XSeg and BiSeNet replay as ONNX Runtime CUDA graphs (less time lost to a game holding the GPU). `GPU_LOCK`: recordings run alone, or they and other CUDA work fail |
 | `modules/utilities.py` | ffmpeg (extract frames, encode, restore audio), temp folders, file type checks |
 | `modules/gpu_processing.py` | CUDA-accelerated OpenCV helpers with CPU fallback |
 | `modules/onnx_optimize.py` | CoreML graph passes (Apple Silicon only) |

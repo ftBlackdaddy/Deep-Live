@@ -18,6 +18,14 @@ gaming" on (Live > Performance), this module:
 All of it is best effort and affects this process only. disable() undoes it,
 and off Windows every call does nothing. No Qt in here: the UI calls enable()
 when live starts and disable() when it stops.
+
+Measured on an RTX 5070 Ti with hardware GPU scheduling off and Rainbow Six
+Siege uncapped in front: the GPU priority class, HIGH or even REALTIME, did
+not change how fast CUDA work ran (about 4x slower than with the game in the
+background). It is kept because it may matter with hardware scheduling on.
+What did help is doing less GPU work per frame: CUDA graphs
+(modules/cuda_graph.py) and, while LoadMonitor below reports live mode as
+busy, masks on alternate frames (face_occluder.py).
 """
 
 from __future__ import annotations
@@ -284,6 +292,68 @@ class PriorityBoost:
         if last_status not in (None, STATUS_SUCCESS):
             return f"GPU unchanged (0x{last_status & 0xFFFFFFFF:08X})"
         return "GPU unchanged"
+
+
+class LoadMonitor:
+    """Tells the live worker when frames take longer than the camera allows.
+
+    Feed it each frame's processing time. It averages them and turns busy
+    once the average has stayed past the camera's frame interval for
+    ``PERSIST_FRAMES`` frames in a row, and back once it has stayed well
+    under it as long. Each state is also held for a couple of seconds. So a
+    single slow frame (a new source face being read), or the time saved by
+    being busy, can't make it flip back and forth."""
+
+    ENTER = 1.05      # busy above 105% of the frame interval
+    EXIT = 0.75       # not busy again below 75%
+    PERSIST_FRAMES = 15
+    HOLD_SECONDS = 2.0
+    ALPHA = 0.15      # weight of the newest frame in the average
+    # The first frames of a session wait for models to load (seconds each):
+    # skip them, and count no frame as more than 2 intervals, so a few huge
+    # frames can't hold the average up long enough to look like a game.
+    WARMUP_FRAMES = 15
+    MAX_SAMPLE = 2.0
+
+    def __init__(self, camera_fps: float, clock=None) -> None:
+        import time
+
+        self._clock = clock or time.monotonic
+        self._budget = 1.0 / max(1.0, float(camera_fps or 30.0))
+        self.reset()
+
+    def reset(self) -> None:
+        self.busy = False
+        self._average: Optional[float] = None
+        self._streak = 0
+        self._skipped = 0
+        self._changed = self._clock()  # settle (model warm-up) before deciding
+
+    @property
+    def average(self) -> Optional[float]:
+        return self._average
+
+    def update(self, frame_seconds: float) -> bool:
+        """Record one frame; returns whether live mode is busy now."""
+        if self._skipped < self.WARMUP_FRAMES:
+            self._skipped += 1
+            return self.busy
+        frame_seconds = min(frame_seconds, self._budget * self.MAX_SAMPLE)
+        if self._average is None:
+            self._average = frame_seconds
+        else:
+            self._average += self.ALPHA * (frame_seconds - self._average)
+        if self.busy:
+            wants_change = self._average < self._budget * self.EXIT
+        else:
+            wants_change = self._average > self._budget * self.ENTER
+        self._streak = self._streak + 1 if wants_change else 0
+        now = self._clock()
+        if self._streak >= self.PERSIST_FRAMES and now - self._changed >= self.HOLD_SECONDS:
+            self.busy = not self.busy
+            self._changed = now
+            self._streak = 0
+        return self.busy
 
 
 _DEFAULT: Optional[PriorityBoost] = None

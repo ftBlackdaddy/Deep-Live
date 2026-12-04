@@ -3,6 +3,7 @@ import shutil
 from typing import Any
 import insightface
 import threading
+import numpy as np
 
 import modules.globals
 from modules import imread_unicode, imwrite_unicode
@@ -50,16 +51,23 @@ def get_face_analyser() -> Any:
                 )
                 from modules.model_downloader import ensure_insightface_pack
 
+                from modules import cuda_graph
+
                 ensure_insightface_pack('buffalo_l')
                 providers = build_provider_config()
-                analyser = insightface.app.FaceAnalysis(
-                    name='buffalo_l',
-                    providers=providers,
-                    allowed_modules=['detection', 'recognition', 'landmark_2d_106']
-                )
-                det_size = _current_det_size()
-                analyser.prepare(ctx_id=0, det_size=det_size)
-                _optimize_det_model(analyser, providers, det_size)
+                # Loading allocates GPU memory: keep it clear of a CUDA graph
+                # recording on another thread (see modules/cuda_graph.py).
+                with cuda_graph.GPU_LOCK.exclusive():
+                    analyser = insightface.app.FaceAnalysis(
+                        name='buffalo_l',
+                        providers=providers,
+                        allowed_modules=['detection', 'recognition', 'landmark_2d_106']
+                    )
+                    det_size = _current_det_size()
+                    analyser.prepare(ctx_id=0, det_size=det_size)
+                    _optimize_det_model(analyser, providers, det_size)
+                _attach_det_graph(analyser, providers, det_size)
+                _lock_plain_sessions(analyser, providers)
                 # Publish only after prepare()/optimize() complete, so a
                 # lock-free reader can never observe a half-built analyser
                 # (insightface fixes det shape at prepare() time).
@@ -115,6 +123,46 @@ def _optimize_det_model(fa: Any, providers, det_size: tuple) -> None:
     det_model.session = onnxruntime.InferenceSession(
         optimized_path, sess_options=session_options, providers=det_providers,
     )
+
+
+def _attach_det_graph(fa: Any, providers, det_size: tuple) -> None:
+    """Replay the detector as a CUDA graph (modules/cuda_graph.py).
+
+    insightface always feeds it a 1x3xHxW blob at det_size, so the shape is
+    fixed until det_size changes, which builds a new analyser anyway. With a
+    game in front this took detection from 19 ms to 11 ms. Other shapes and
+    other providers use the plain session, which stays loaded (17 MB)."""
+    from modules import cuda_graph
+
+    if not cuda_graph.cuda_selected(providers):
+        return
+    det_model = fa.det_model
+    model_path = getattr(det_model, "model_file", None)
+    input_name = getattr(det_model, "input_name", None)
+    if not model_path or not input_name or not os.path.exists(model_path):
+        return
+    if isinstance(det_model.session, cuda_graph.SessionAdapter):
+        return
+    width, height = det_size
+    feeds = {input_name: np.zeros((1, 3, height, width), dtype=np.float32)}
+    graph = cuda_graph.create(model_path, feeds, label="face detector")
+    if graph is not None:
+        det_model.session = cuda_graph.SessionAdapter(graph, underlying=det_model.session)
+
+
+def _lock_plain_sessions(fa: Any, providers) -> None:
+    """Make the analyser's plain CUDA sessions (recognition, landmarks, and
+    the detector if it has no graph) wait for any CUDA graph recording, so
+    one never breaks the other (modules/cuda_graph.py)."""
+    from modules import cuda_graph
+
+    if not cuda_graph.cuda_selected(providers):
+        return
+    for model in getattr(fa, "models", {}).values():
+        session = getattr(model, "session", None)
+        if session is None or isinstance(session, (cuda_graph.SessionAdapter, cuda_graph.LockedSession)):
+            continue
+        model.session = cuda_graph.LockedSession(session)
 
 
 def _needs_landmark() -> bool:

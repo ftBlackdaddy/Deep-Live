@@ -209,5 +209,61 @@ class RealWindowsSmokeTest(unittest.TestCase):
         self.assertEqual(api.get_gpu_class(), original_gpu)
 
 
+class LoadMonitorTest(unittest.TestCase):
+    """When live frames take longer than the camera allows (a game holding
+    the GPU), the worker lightens the mask work."""
+
+    def setUp(self):
+        self.now = 0.0
+        self.monitor = pp.LoadMonitor(30.0, clock=lambda: self.now)
+
+    def feed(self, ms, frames=10, step=0.1):
+        busy = None
+        for _ in range(frames):
+            self.now += step
+            busy = self.monitor.update(ms / 1000.0)
+        return busy
+
+    def warm_up(self):
+        """The first frames of a session, while models load."""
+        self.assertFalse(self.feed(3000, frames=pp.LoadMonitor.WARMUP_FRAMES, step=0.2))
+
+    def test_model_loading_at_start_is_not_a_game(self):
+        # Seconds-long frames while the models load, then a normal session.
+        self.assertFalse(self.feed(3000, frames=20, step=3.0))
+        for _ in range(60):
+            self.assertFalse(self.feed(20, frames=1, step=0.033))
+
+    def test_waits_for_the_settle_time_before_deciding(self):
+        self.assertFalse(self.feed(60, frames=18, step=0.1))   # 1.8 s in: still settling
+        self.assertTrue(self.feed(60, frames=20, step=0.1))
+
+    def test_fast_frames_never_turn_busy(self):
+        self.warm_up()
+        self.assertFalse(self.feed(20, frames=60))
+
+    def test_turns_busy_and_back_with_hysteresis(self):
+        self.warm_up()
+        self.assertTrue(self.feed(55, frames=40))
+        # Light mode saves some time but still over 75% of 33 ms: stay busy.
+        self.assertTrue(self.feed(28, frames=60))
+        # The game went to the background: well under the budget.
+        self.assertFalse(self.feed(15, frames=60))
+        self.assertFalse(self.feed(30, frames=60))  # 90% of budget: not busy again
+
+    def test_one_slow_frame_does_not_flip_it(self):
+        self.warm_up()
+        self.feed(15, frames=40)
+        self.assertFalse(self.monitor.update(0.5))
+        self.assertFalse(self.feed(15, frames=30))
+
+    def test_reset_clears_the_state(self):
+        self.warm_up()
+        self.assertTrue(self.feed(60, frames=40))
+        self.monitor.reset()
+        self.assertFalse(self.monitor.busy)
+        self.assertIsNone(self.monitor.average)
+
+
 if __name__ == "__main__":
     unittest.main()

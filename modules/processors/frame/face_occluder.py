@@ -31,12 +31,17 @@ The originals are rewritten once into GPU-friendly copies next to them:
 * Both copies take the raw uint8 BGR crop and normalize it on the GPU.
   BiSeNet's ImageNet normalization in numpy alone cost 5 ms per frame.
 
+On the CUDA provider both copies replay as CUDA graphs (modules/cuda_graph.py),
+and while a game holds the GPU they refresh on alternate frames (see "refresh
+on alternate frames" below).
+
 If a model is missing or fails, callers get ``None`` and fall back to the
 plain geometric mask, so the swap itself never stops.
 """
 
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
@@ -44,6 +49,7 @@ import cv2
 import numpy as np
 
 import modules.globals
+from modules import cuda_graph
 from modules.paths import MODELS_DIR
 
 XSEG_FILE = "xseg_1.onnx"
@@ -242,16 +248,42 @@ def _load(kind: str) -> None:
     try:
         source = model_path(kind)
         path = _prepare_xseg(source) if kind == "xseg" else _prepare_parser(source)
-        options = ort.SessionOptions()
-        options.log_severity_level = 3
-        session = ort.InferenceSession(path, options, providers=_providers())
-        # Warm up so the first live frame doesn't pay cuDNN autotuning.
         size = XSEG_SIZE if kind == "xseg" else PARSER_SIZE
         dummy = np.zeros((1, size, size, 3), dtype=np.uint8)
-        session.run(None, {session.get_inputs()[0].name: dummy})
+
+        def make_plain():
+            options = ort.SessionOptions()
+            options.log_severity_level = 3
+            return ort.InferenceSession(path, options, providers=_providers())
+
+        session = None
+        where = None
+        providers = _providers()
+        use_cuda = cuda_graph.cuda_selected(providers)
+        if use_cuda:
+            # The crop is always 1 x size x size x 3, so the model can replay
+            # as one CUDA graph (modules/cuda_graph.py). The plain session is
+            # only built if a replay fails.
+            options = ort.SessionOptions()
+            options.log_severity_level = 3
+            graph = cuda_graph.create(path, {"image": dummy}, options, label=f"{kind} mask model")
+            if graph is not None:
+                session = cuda_graph.SessionAdapter(graph, make_underlying=make_plain)
+                where = "CUDAExecutionProvider (CUDA graph)"
+        if session is None and use_cuda:
+            # Keep this load and its runs clear of graph recordings elsewhere.
+            with cuda_graph.GPU_LOCK.exclusive():
+                plain = make_plain()
+            session = cuda_graph.LockedSession(plain)
+            where = plain.get_providers()[0]
+        elif session is None:
+            session = make_plain()
+            where = session.get_providers()[0]
+        # Warm up so the first live frame doesn't pay cuDNN autotuning.
+        session.run(None, {"image": dummy})
         with _lock:
             _sessions[kind] = session
-        print(f"[DLC.FACE-OCCLUDER] {os.path.basename(source)} ready on {session.get_providers()[0]}")
+        print(f"[DLC.FACE-OCCLUDER] {os.path.basename(source)} ready on {where}")
     except Exception as e:  # missing onnx package, bad file, provider error...
         with _lock:
             _sessions[kind] = None
@@ -412,6 +444,78 @@ def _run_parser(session, frame: np.ndarray, M: np.ndarray, base: int) -> Optiona
     return _soften(1.0 - inner, MASK_SIZE * 0.015)
 
 
+# --- refresh on alternate frames while a game holds the GPU ------------------
+#
+# While live mode can't keep up because a game is using the graphics card
+# (modules.globals.live_gpu_busy, set by the live worker), each face's two
+# masks are refreshed on alternate frames: XSeg on one, BiSeNet on the next,
+# each reusing its own result from the frame before. With one model on, it
+# runs every other frame. The masks are in the face's aligned space, so a
+# reused one still follows the face; it only lags a hand or the mouth by one
+# frame. Faces are matched between frames by where their crop sits.
+
+_REUSE_MAX_AGE = 0.25    # seconds; an older mask is always recomputed
+_TRACK_TIMEOUT = 0.5     # forget a face not seen for this long
+_MAX_TRACKS = 8
+_track_lock = threading.Lock()
+_tracks = []
+
+
+class _Track:
+    __slots__ = ("center", "size", "turn", "seen", "masks")
+
+    def __init__(self, center, size, now):
+        self.center = center
+        self.size = size
+        self.turn = 0
+        self.seen = now
+        self.masks = {}  # kind -> (time, mask or None)
+
+
+def _crop_geometry(M: np.ndarray, base: int):
+    """Centre (frame pixels) and side length of the aligned crop."""
+    M = np.asarray(M, dtype=np.float64)
+    inverse = cv2.invertAffineTransform(M)
+    center = inverse[:, :2] @ np.array([base / 2.0, base / 2.0]) + inverse[:, 2]
+    scale = float(np.sqrt(abs(np.linalg.det(M[:, :2])))) or 1.0
+    return center, base / scale
+
+
+def _track_for(M: np.ndarray, base: int, now: float) -> _Track:
+    center, size = _crop_geometry(M, base)
+    with _track_lock:
+        _tracks[:] = [t for t in _tracks if now - t.seen <= _TRACK_TIMEOUT]
+        best, best_distance = None, None
+        for track in _tracks:
+            distance = float(np.hypot(*(track.center - center)))
+            if distance < 0.35 * size and 0.75 < track.size / size < 1.33:
+                if best is None or distance < best_distance:
+                    best, best_distance = track, distance
+        if best is None:
+            best = _Track(center, size, now)
+            _tracks.append(best)
+            del _tracks[:-_MAX_TRACKS]
+        else:
+            best.turn += 1
+        best.center, best.size, best.seen = center, size, now
+        return best
+
+
+def _forget_tracks() -> None:
+    with _track_lock:
+        _tracks.clear()
+
+
+class _Reused:
+    """Future-like holder for a mask kept from the previous frame."""
+
+    def __init__(self, mask):
+        self._mask = mask
+
+    def result(self):
+        return self._mask
+
+
 class MaskJob:
     """Masks for one face, computed on worker threads. Call ``result()``
     after the swap model has run. It returns a MASK_SIZE x MASK_SIZE uint8
@@ -419,14 +523,20 @@ class MaskJob:
     where the swap may paint, lower in the holes. The caller multiplies it
     into its usual template. None means no holes this frame."""
 
-    def __init__(self, futures):
+    def __init__(self, futures, kinds=None, track=None):
         self._futures = futures
+        self._kinds = kinds or [None] * len(futures)
+        self._track = track
 
     def result(self) -> Optional[np.ndarray]:
         masks, error = [], None
-        for future in self._futures:  # wait for all: they read the frame
+        for kind, future in zip(self._kinds, self._futures):  # wait for all: they read the frame
             try:
-                masks.append(future.result())
+                mask = future.result()
+                masks.append(mask)
+                if self._track is not None and not isinstance(future, _Reused):
+                    with _track_lock:
+                        self._track.masks[kind] = (time.monotonic(), mask)
             except Exception as e:
                 error = e
         if error is not None:
@@ -468,19 +578,44 @@ def start(frame: np.ndarray, M: np.ndarray, base: int) -> Optional[MaskJob]:
     if _wants_xseg():
         session = _session("xseg")
         if session is not None:
-            jobs.append((_run_xseg, session, (
+            jobs.append(("xseg", _run_xseg, session, (
                 bool(getattr(modules.globals, "occlusion_mask", False)),
                 bool(getattr(modules.globals, "fit_face_outline", False)),
             )))
     if getattr(modules.globals, "real_mouth", False):
         session = _session("parser")
         if session is not None:
-            jobs.append((_run_parser, session, ()))
+            jobs.append(("parser", _run_parser, session, ()))
     if not jobs:
         return None
+
+    # Under load, decide per model whether to rerun it or reuse last frame's.
+    track = None
+    reuse = {}
+    if getattr(modules.globals, "live_gpu_busy", False):
+        now = time.monotonic()
+        track = _track_for(M, base, now)
+        with _track_lock:
+            for index, (kind, *_rest) in enumerate(jobs):
+                kept = track.masks.get(kind)
+                due = (track.turn + index) % 2 == 0
+                if kept is not None and not due and now - kept[0] <= _REUSE_MAX_AGE:
+                    reuse[kind] = kept[1]
+    elif _tracks:
+        _forget_tracks()
+
+    kinds = [kind for kind, *_rest in jobs]
     if any("DmlExecutionProvider" in str(p) for p in modules.globals.execution_providers):
         # DirectML shares one device queue that the swapper guards with a
         # lock: run here under the same lock instead of in parallel.
         with modules.globals.dml_lock:
-            return MaskJob([_Done(fn, session, frame, M, base, *extra) for fn, session, extra in jobs])
-    return MaskJob([_executor.submit(fn, session, frame, M, base, *extra) for fn, session, extra in jobs])
+            futures = [
+                _Reused(reuse[kind]) if kind in reuse else _Done(fn, session, frame, M, base, *extra)
+                for kind, fn, session, extra in jobs
+            ]
+        return MaskJob(futures, kinds, track)
+    futures = [
+        _Reused(reuse[kind]) if kind in reuse else _executor.submit(fn, session, frame, M, base, *extra)
+        for kind, fn, session, extra in jobs
+    ]
+    return MaskJob(futures, kinds, track)
