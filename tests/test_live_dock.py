@@ -13,6 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np  # noqa: E402
+from PySide6.QtCore import QThread  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import modules.globals  # noqa: E402
@@ -43,6 +44,25 @@ class _StubCapture:
         self.released = True
 
 
+class _FakePriority:
+    """Stands in for modules.process_priority so going live in a test never
+    changes the test process's real CPU/GPU priority."""
+
+    def __init__(self):
+        self.calls = []
+
+    def enable(self):
+        self.calls.append("enable")
+        return "Priority boost on: fake"
+
+    def disable(self):
+        self.calls.append("disable")
+        return "Priority boost off"
+
+    def hint(self):
+        return ""
+
+
 def _spin(ms=150):
     deadline = time.time() + ms / 1000
     while time.time() < deadline:
@@ -54,13 +74,17 @@ class LiveDockTest(unittest.TestCase):
     def setUp(self):
         lib_file = os.path.join(tempfile.mkdtemp(), "lib.json")
         saved = {k: getattr(modules.globals, k) for k in (
-            "virtual_camera", "live_passthrough", "map_faces", "source_path", "show_fps")}
+            "virtual_camera", "live_passthrough", "map_faces", "source_path", "show_fps",
+            "priority_boost")}
         self.addCleanup(lambda: [setattr(modules.globals, k, v) for k, v in saved.items()])
         modules.globals.virtual_camera = False
         modules.globals.live_passthrough = True  # real camera: no model needed
         modules.globals.map_faces = False
         modules.globals.show_fps = False
+        modules.globals.priority_boost = True
+        self.priority = _FakePriority()
         patches = [
+            patch.object(ui, "process_priority", self.priority),
             patch.object(ui, "FaceLibrary", lambda: FaceLibrary(lib_file)),
             patch.object(ui, "global_hotkeys_supported", lambda: False),
             patch.object(ui, "get_available_cameras", lambda: ([], ["No cameras found"])),
@@ -138,6 +162,43 @@ class LiveDockTest(unittest.TestCase):
         self.assertTrue(cap.released)
         self.assertFalse(win._preview_card.isVisible())
         self.assertFalse(win._preview_bar.isVisible())
+
+    def test_priority_boost_follows_live_and_the_switch(self):
+        win = self.win
+        ui._open_webcam_preview(0)
+        view = ui._WEBCAM_PREVIEW
+        _spin(100)
+        self.assertEqual(self.priority.calls, ["enable"], "going live did not boost")
+        self.assertEqual(view._processing_worker.priority(), QThread.Priority.HighestPriority)
+
+        # Turning the switch off while live takes effect immediately.
+        self.assertTrue(win.sw_priority_boost.isChecked())
+        win.sw_priority_boost.setChecked(False)
+        _spin(50)
+        self.assertIs(modules.globals.priority_boost, False)
+        self.assertEqual(self.priority.calls, ["enable", "disable"])
+        self.assertEqual(view._processing_worker.priority(), QThread.Priority.NormalPriority)
+
+        # Stopping live has nothing left to undo.
+        win._on_live()
+        _spin()
+        self.assertIsNone(ui._WEBCAM_PREVIEW)
+        self.assertEqual(self.priority.calls, ["enable", "disable"])
+
+    def test_no_boost_when_the_setting_is_off(self):
+        modules.globals.priority_boost = False
+        ui._open_webcam_preview(0)
+        _spin(100)
+        self.win._on_live()
+        _spin()
+        self.assertEqual(self.priority.calls, [])
+
+    def test_stopping_live_restores_priority(self):
+        ui._open_webcam_preview(0)
+        _spin(100)
+        self.win._on_live()
+        _spin()
+        self.assertEqual(self.priority.calls, ["enable", "disable"])
 
     def test_caption_follows_active_face(self):
         ui._open_webcam_preview(0)

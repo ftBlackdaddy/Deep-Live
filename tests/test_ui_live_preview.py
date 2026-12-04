@@ -4,9 +4,12 @@ Runs the real widgets and worker threads under Qt's offscreen platform. No
 model is ever loaded: face detection and the frame-processor list are stubbed,
 so the tests exercise control flow only and stay fast.
 """
+import copy
+import json
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -16,6 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np  # noqa: E402
+from PySide6.QtCore import QThread, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import modules.globals  # noqa: E402
@@ -56,6 +60,55 @@ class _StubCapture:
         self.released = True
 
 
+class _FastCapture(_StubCapture):
+    read_delay = 0.01
+
+
+class _DeadCapture(_StubCapture):
+    def start(self, width=0, height=0, fps=0):
+        return False
+
+
+class _FakePriority:
+    """Stands in for modules.process_priority: records calls, touches no OS state."""
+
+    def __init__(self):
+        self.calls = []
+
+    def enable(self):
+        self.calls.append("enable")
+        return "Priority boost on: fake"
+
+    def disable(self):
+        self.calls.append("disable")
+        return "Priority boost off"
+
+    def hint(self):
+        return ""
+
+
+def _quiet_live_globals(test):
+    """No source face, no mapping, and nothing sent to the real virtual camera
+    (it defaults to on); restored after the test."""
+    saved = {k: getattr(modules.globals, k) for k in (
+        "virtual_camera", "source_path", "map_faces", "live_passthrough")}
+    test.addCleanup(lambda: [setattr(modules.globals, k, v) for k, v in saved.items()])
+    modules.globals.virtual_camera = False
+    modules.globals.source_path = None
+    modules.globals.map_faces = False
+    modules.globals.live_passthrough = False
+
+
+def _live_patches(capture=_StubCapture):
+    """Stub camera, no models, no frame processors."""
+    return [
+        patch.object(ui, "VideoCapturer", capture),
+        patch.object(ui, "get_frame_processors_modules", lambda *_: []),
+        patch.object(ui, "detect_one_face_fast", lambda *_: None),
+        patch.object(ui, "detect_many_faces_fast", lambda *_: None),
+    ]
+
+
 class CloseEventShutdownTest(unittest.TestCase):
     """A worker that outlives the grace period must still be joined.
 
@@ -92,10 +145,6 @@ class CloseEventShutdownTest(unittest.TestCase):
     def test_close_event_survives_failed_camera_start(self):
         """__init__ returns early when the camera will not open, so closeEvent
         runs against a half-built window."""
-        class _DeadCapture(_StubCapture):
-            def start(self, width=0, height=0, fps=0):
-                return False
-
         with patch.object(ui, "VideoCapturer", _DeadCapture):
             window = ui.WebcamPreviewWindow(0)
             self.addCleanup(window.deleteLater)
@@ -176,7 +225,7 @@ class SourceReloadTest(unittest.TestCase):
         processed_q = queue.Queue(maxsize=2)
         stop = threading.Event()
 
-        modules.globals.map_faces = False
+        _quiet_live_globals(self)
         modules.globals.source_path = "A"
 
         def count(path):
@@ -219,6 +268,150 @@ class SourceReloadTest(unittest.TestCase):
             finally:
                 stop.set()
                 worker.wait(5000)
+
+
+class DrainToNewestFrameTest(unittest.TestCase):
+    """A slowed-down worker processes the newest frame, not a stale one."""
+
+    def test_worker_skips_to_the_newest_queued_frame(self):
+        saved = {k: getattr(modules.globals, k) for k in (
+            "live_passthrough", "virtual_camera", "live_mirror")}
+        self.addCleanup(lambda: [setattr(modules.globals, k, v) for k, v in saved.items()])
+        modules.globals.live_passthrough = True  # plain camera: no model needed
+        modules.globals.virtual_camera = False
+        modules.globals.live_mirror = False
+
+        capture_q = queue.Queue(maxsize=2)
+        processed_q = queue.Queue(maxsize=2)
+        stop = threading.Event()
+        capture_q.put(np.full((16, 16, 3), 1, dtype=np.uint8))
+        capture_q.put(np.full((16, 16, 3), 2, dtype=np.uint8))
+
+        with patch.object(ui, "get_frame_processors_modules", lambda *_: []):
+            worker = ui._ProcessingWorker(capture_q, processed_q, stop, 30.0)
+            worker.start()
+            try:
+                first = processed_q.get(timeout=5)
+            finally:
+                stop.set()
+                worker.wait(5000)
+        self.assertEqual(int(first[0, 0, 0]), 2, "the stale frame was processed first")
+        self.assertTrue(processed_q.empty(), "the stale frame was processed as well")
+
+
+class MinimizedPreviewTest(unittest.TestCase):
+    """A minimized window skips the drawing work but keeps draining."""
+
+    def _pump(self, window, seconds):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            window._tick()
+            time.sleep(0.01)
+
+    def test_minimized_preview_skips_drawing(self):
+        _quiet_live_globals(self)
+        patches = _live_patches(_FastCapture)
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        window = ui.WebcamPreviewWindow(0)
+        self.addCleanup(window.deleteLater)
+        try:
+            window._timer.stop()  # _tick is driven by hand below
+            drawn = []
+            window._view.set_frame = drawn.append
+            window.show()
+
+            window.setWindowState(Qt.WindowState.WindowMinimized)
+            self.assertTrue(window.isMinimized())
+            self._pump(window, 0.4)
+            self.assertEqual(drawn, [], "a minimized preview was still drawn")
+
+            window.setWindowState(Qt.WindowState.WindowNoState)
+            self._pump(window, 0.4)
+            self.assertTrue(drawn, "the restored preview never drew a frame")
+        finally:
+            window.close()  # joins the workers while the stubs are in place
+
+
+class PriorityBoostWiringTest(unittest.TestCase):
+    """apply_priority_boost raises the workers and the process, and the
+    session gives the priority back when it ends."""
+
+    def test_boost_raises_threads_and_close_restores(self):
+        fake = _FakePriority()
+        patches = _live_patches() + [patch.object(ui, "process_priority", fake)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        _quiet_live_globals(self)
+        window = ui.WebcamPreviewWindow(0)
+        self.addCleanup(window.deleteLater)
+        workers =(window._capture_worker, window._processing_worker)
+        try:
+            self.assertEqual(window.apply_priority_boost(True), "Priority boost on: fake")
+            for worker in workers:
+                self.assertEqual(worker.priority(), QThread.Priority.HighestPriority)
+
+            self.assertEqual(window.apply_priority_boost(False), "Priority boost off")
+            for worker in workers:
+                self.assertEqual(worker.priority(), QThread.Priority.NormalPriority)
+            self.assertEqual(fake.calls, ["enable", "disable"])
+
+            # Off again while already off: nothing to undo.
+            window.apply_priority_boost(False)
+            self.assertEqual(fake.calls, ["enable", "disable"])
+
+            window.apply_priority_boost(True)
+        finally:
+            window.close()
+        self.assertEqual(
+            fake.calls, ["enable", "disable", "enable", "disable"],
+            "closing a boosted session must restore the priority exactly once",
+        )
+
+    def test_session_whose_camera_failed_is_never_boosted(self):
+        _quiet_live_globals(self)
+        fake = _FakePriority()
+        with patch.object(ui, "VideoCapturer", _DeadCapture), \
+             patch.object(ui, "process_priority", fake):
+            window = ui.WebcamPreviewWindow(0)
+            self.addCleanup(window.deleteLater)
+            self.assertEqual(window.apply_priority_boost(True), "")
+            window.close()
+        self.assertEqual(fake.calls, [])
+
+
+class PriorityBoostSettingTest(unittest.TestCase):
+    """The switch is saved and loaded like the other live settings."""
+
+    def setUp(self):
+        # Work in a temp folder: save_switch_states writes ./switch_states.json,
+        # and the user's real one sits in the repo root.
+        old_cwd = os.getcwd()
+        os.chdir(tempfile.mkdtemp())
+        self.addCleanup(os.chdir, old_cwd)
+        saved = {
+            k: copy.deepcopy(v) for k, v in vars(modules.globals).items()
+            if not k.startswith("_")
+            and isinstance(v, (bool, int, float, str, tuple, list, dict, type(None)))
+        }
+        self.addCleanup(lambda: [setattr(modules.globals, k, v) for k, v in saved.items()])
+
+    def test_saved_value_round_trips(self):
+        modules.globals.priority_boost = False
+        ui.save_switch_states()
+        modules.globals.priority_boost = True
+        ui.load_switch_states()
+        self.assertIs(modules.globals.priority_boost, False)
+
+    def test_bad_or_missing_value_keeps_the_current_one(self):
+        for state in ({"priority_boost": "yes"}, {}):
+            with open("switch_states.json", "w") as handle:
+                json.dump(state, handle)
+            modules.globals.priority_boost = True
+            ui.load_switch_states()
+            self.assertIs(modules.globals.priority_boost, True, state)
 
 
 class RandomFaceDownloadTest(unittest.TestCase):

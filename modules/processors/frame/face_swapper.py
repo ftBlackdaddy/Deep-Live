@@ -760,17 +760,21 @@ def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.nda
 
     sharpness_value = getattr(modules.globals, "sharpness", 0.0)
     enable_interpolation = getattr(modules.globals, "enable_interpolation", False)
+    interpolation_weight = getattr(modules.globals, "interpolation_weight", 0.2)
+    sharpening = sharpness_value > 0.0 and bool(swapped_face_bboxes)
+    interpolating = enable_interpolation and 0 < interpolation_weight < 1
 
-    # Skip copy when no post-processing is active
-    if sharpness_value <= 0.0 and not enable_interpolation:
+    # Skip the full-frame copy when nothing below would change the frame.
+    # Interpolation is on by default with weight 0, which is a no-op: before,
+    # that still copied every live frame.
+    if not sharpening and not interpolating:
         PREVIOUS_FRAME_RESULT = None
         return current_frame
 
     processed_frame = current_frame.copy()
 
     # 1. Apply Sharpening (if enabled) with optimized kernel for Apple Silicon
-    sharpness_value = getattr(modules.globals, "sharpness", 0.0)
-    if sharpness_value > 0.0 and swapped_face_bboxes:
+    if sharpening:
         height, width = processed_frame.shape[:2]
         for bbox in swapped_face_bboxes:
             # Ensure bbox is iterable and has 4 elements
@@ -804,12 +808,9 @@ def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.nda
 
 
     # 2. Apply Interpolation (if enabled)
-    enable_interpolation = getattr(modules.globals, "enable_interpolation", False)
-    interpolation_weight = getattr(modules.globals, "interpolation_weight", 0.2)
-
     final_frame = processed_frame # Start with the current (potentially sharpened) frame
 
-    if enable_interpolation and 0 < interpolation_weight < 1:
+    if interpolating:
         if PREVIOUS_FRAME_RESULT is not None and PREVIOUS_FRAME_RESULT.shape == processed_frame.shape and PREVIOUS_FRAME_RESULT.dtype == processed_frame.dtype:
             # Perform interpolation
             try:

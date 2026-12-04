@@ -19,6 +19,9 @@ github.com/ftBlackdaddy/Deep-Live with a Windows installer and in-app updates.
 `modules/ui.py` `init()` → `MainWindow`.
 Live: `WebcamPreviewWindow` → `_CaptureWorker` (camera) → `_ProcessingWorker`
 (calls each processor's `process_frame`) → `_VideoView` + `virtual_camera`.
+Going live boosts the process (`process_priority.enable()`: GPU/CPU priority,
+no power throttling) when Live > Performance > "Stay fast while gaming" is on;
+the switch and stopping live call `disable()`.
 
 ## File map
 
@@ -40,6 +43,7 @@ Live: `WebcamPreviewWindow` → `_CaptureWorker` (camera) → `_ProcessingWorker
 | `modules/no_swap_fallback.py` | What live output shows when no face is swapped |
 | `modules/virtual_camera.py` | OBS Virtual Camera output (BGR→NV12, color ranges) |
 | `modules/video_capture.py` | Camera capture (DirectShow/MSMF on Windows) |
+| `modules/process_priority.py` | Live-mode boost so games don't slow it down: GPU scheduling priority (D3DKMT), CPU above normal, power throttling off; restores on disable (no Qt) |
 | `modules/utilities.py` | ffmpeg (extract frames, encode, restore audio), temp folders, file type checks |
 | `modules/gpu_processing.py` | CUDA-accelerated OpenCV helpers with CPU fallback |
 | `modules/onnx_optimize.py` | CoreML graph passes (Apple Silicon only) |

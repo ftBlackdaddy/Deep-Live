@@ -27,6 +27,21 @@
 
 Maintainers: [RELEASING.md](RELEASING.md) explains how to publish an update.
 
+### If live mode slows down while you game
+
+A game in the foreground takes the graphics card first, which can cut the live
+frame rate. **Live > Performance > Stay fast while gaming** (on by default)
+asks Windows to give live mode priority on the graphics card and CPU. The game
+may lose a few FPS in exchange. If live mode is still slow:
+
+- **Cap the game's frame rate** with its in-game limiter or the NVIDIA Control
+  Panel's *Max Frame Rate*. An uncapped game uses all of the graphics card;
+  this helps the most.
+- Try turning on **Hardware-accelerated GPU scheduling** (Windows Settings >
+  System > Display > Graphics), then restart. Turn it back off if it's worse.
+- Lighten the live load: camera resolution 1280 x 720 instead of 1920 x 1080,
+  detection size 320, or *Real mouth* off.
+
 ##  Disclaimer
 
 This deepfake software is designed to be a productive tool for the AI-generated media industry. It can assist artists in animating custom characters, creating engaging content, and even using models for clothing design.

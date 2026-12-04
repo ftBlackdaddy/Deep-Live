@@ -58,6 +58,9 @@ live_passthrough: bool = False
 camera_name: str | None = None
 # Measured live output rate, written by the processing worker (UI reads it).
 live_fps: float = 0.0
+# "Stay fast while gaming": while live, raise this process's GPU and CPU
+# priority and opt out of power throttling (modules/process_priority.py).
+priority_boost: bool = True
 
 # System Configuration
 max_memory: int | None = None        # Memory limit in GB? (Needs clarification)

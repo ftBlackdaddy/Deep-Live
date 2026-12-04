@@ -87,6 +87,7 @@ from modules.face_hotkeys import (
 from modules.gettext import LanguageManager
 from modules.gpu_processing import gpu_cvt_color, gpu_flip, gpu_resize
 from modules.processors.frame.core import get_frame_processors_modules
+from modules import process_priority
 from modules.ui_theme import COLORS, FONT_FAMILIES, build_stylesheet
 from modules.ui_update import UpdateController
 from modules.ui_widgets import (
@@ -284,6 +285,7 @@ def save_switch_states():
         "virtual_camera": modules.globals.virtual_camera,
         "vcam_color": modules.globals.vcam_color,
         "camera_name": modules.globals.camera_name,
+        "priority_boost": modules.globals.priority_boost,
     }
     try:
         with open("switch_states.json", "w") as f:
@@ -333,7 +335,7 @@ def load_switch_states():
             modules.globals.vcam_color = state["vcam_color"]
         if isinstance(state.get("camera_name"), str):
             modules.globals.camera_name = state["camera_name"]
-        for key in ("occlusion_mask", "real_mouth", "fit_face_outline"):
+        for key in ("occlusion_mask", "real_mouth", "fit_face_outline", "priority_boost"):
             if isinstance(state.get(key), bool):
                 setattr(modules.globals, key, state[key])
     except FileNotFoundError:
@@ -1030,6 +1032,19 @@ class MainWindow(QMainWindow):
             on_change=self._on_map_faces_toggled,
         )
         v.addWidget(swapping)
+
+        performance = Card(_("Performance"))
+        self.sw_priority_boost = self._switch(
+            performance, "priority_boost", "Stay fast while gaming",
+            "Gives live mode priority on the CPU and graphics card so games don't slow it down",
+            "While live, Windows is asked to run the face swap's graphics "
+            "card work at high priority, the CPU priority is raised to "
+            "above normal, and background power throttling is turned off. "
+            "A game running at the same time may lose a few FPS. Takes "
+            "effect immediately.",
+            on_change=self._on_priority_boost_toggled,
+        )
+        v.addWidget(performance)
         v.addStretch(1)
         return page
 
@@ -1741,6 +1756,14 @@ class MainWindow(QMainWindow):
         if not value:
             close_mapper_window()
 
+    def _on_priority_boost_toggled(self, value: bool) -> None:
+        # Applies to the running session right away; the next one reads the
+        # global in _open_webcam_preview.
+        if _WEBCAM_PREVIEW is not None:
+            summary = _WEBCAM_PREVIEW.apply_priority_boost(value)
+            if summary:
+                update_status(summary)
+
     def _on_enhancer_change(self, choice: str) -> None:
         key_map = {
             "None": None,
@@ -2038,6 +2061,13 @@ class _ProcessingWorker(QThread):
                 frame = self._cq.get(timeout=0.05)
             except queue.Empty:
                 continue
+            # When processing falls behind the camera (a game holding the GPU),
+            # work on the newest frame rather than one that is already stale.
+            try:
+                while True:
+                    frame = self._cq.get_nowait()
+            except queue.Empty:
+                pass
 
             swapped = False  # did a face swap actually land on this frame?
             temp_frame = frame
@@ -2319,6 +2349,7 @@ class WebcamPreviewWindow(QWidget):
         self._popped_out = False
         self._stopping = False
         self._docked = False
+        self._boosted = False  # process_priority.enable() done for this session
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self._view = _VideoView()
@@ -2419,6 +2450,47 @@ class WebcamPreviewWindow(QWidget):
         super().resizeEvent(event)
         self._place_buttons()
 
+    # ── priority ─────────────────────────────────────────────────────────
+
+    def apply_priority_boost(self, enabled: bool) -> str:
+        """Turn "Stay fast while gaming" on or off for this session.
+
+        On: the capture and processing threads run at the highest thread
+        priority, and the process gets the GPU/CPU/throttling boost from
+        modules.process_priority. Off: both are undone. A session whose
+        camera failed to start (no running workers) is left alone. Returns
+        the summary, which is also printed to the log."""
+        workers = [
+            worker
+            for worker in (
+                getattr(self, "_capture_worker", None),
+                getattr(self, "_processing_worker", None),
+            )
+            if worker is not None and worker.isRunning()
+        ]
+        if enabled and not workers:
+            return ""
+        # setPriority only acts on a running thread (checked above).
+        thread_priority = (
+            QThread.Priority.HighestPriority if enabled else QThread.Priority.NormalPriority
+        )
+        for worker in workers:
+            worker.setPriority(thread_priority)
+        summary = ""
+        if enabled:
+            summary = process_priority.enable()
+            self._boosted = True
+        elif self._boosted:
+            summary = process_priority.disable()
+            self._boosted = False
+        if summary:
+            print(f"[webcam] {summary}", flush=True)
+        if enabled:
+            hint = process_priority.hint()
+            if hint:
+                print(f"[webcam] {hint}", flush=True)
+        return summary
+
     # ── frames ───────────────────────────────────────────────────────────
 
     def _tick(self) -> None:
@@ -2429,9 +2501,11 @@ class WebcamPreviewWindow(QWidget):
             bgr_frame = self._processed_queue.get_nowait()
         except queue.Empty:
             return
-        # Hidden (preview collapsed): keep draining so the workers never stall
-        # and the virtual camera keeps streaming, but skip the drawing work.
-        if self.isVisible():
+        # Hidden (preview collapsed) or minimized: keep draining so the workers
+        # never stall and the virtual camera keeps streaming, but skip the
+        # drawing work. isVisible() stays True for a minimized window, so its
+        # top-level window (the main window when docked) is checked too.
+        if self.isVisible() and not self.window().isMinimized():
             self._view.set_frame(bgr_frame)
 
     # ── shutdown ─────────────────────────────────────────────────────────
@@ -2482,6 +2556,13 @@ class WebcamPreviewWindow(QWidget):
                 cap.release()
             except Exception:
                 pass
+        # The workers are joined, so nothing runs boosted any more: give the
+        # process its normal priorities back.
+        if getattr(self, "_boosted", False):
+            summary = process_priority.disable()
+            self._boosted = False
+            if summary:
+                print(f"[webcam] {summary}", flush=True)
         global _WEBCAM_PREVIEW
         if _WEBCAM_PREVIEW is self:
             _WEBCAM_PREVIEW = None
@@ -2496,6 +2577,8 @@ def _open_webcam_preview(camera_index: int) -> None:
     if _WEBCAM_PREVIEW is not None:
         _WEBCAM_PREVIEW.stop()
     _WEBCAM_PREVIEW = WebcamPreviewWindow(camera_index)
+    if modules.globals.priority_boost:
+        _WEBCAM_PREVIEW.apply_priority_boost(True)
     if _MAIN is not None:
         _MAIN.set_live_state(True)
         _MAIN.show_live_view(_WEBCAM_PREVIEW)
