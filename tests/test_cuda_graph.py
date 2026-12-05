@@ -170,6 +170,80 @@ class GpuLockTest(unittest.TestCase):
         self.assertEqual(order, ["record", "late run"])
 
 
+class ProbeGraph(cuda_graph.GraphSession):
+    """A GraphSession without ONNX Runtime: records which thread did what."""
+
+    def __init__(self, fail_record=False, fail_replay=False):
+        self.fail_record = fail_record
+        self.fail_replay = fail_replay
+        self.replay_threads = []
+        super().__init__("probe.onnx", {"x": np.zeros((1, 4), np.float32)})
+
+    def _record(self, model_path, example_feeds, session_options, device_id):
+        if self.fail_record:
+            raise RuntimeError("recording refused")
+        self.recorded_on = threading.get_ident()
+        self._specs = {"x": ((1, 4), np.dtype(np.float32))}
+        self.output_names = ["y"]
+
+    def _replay(self, feeds):
+        if self.fail_replay:
+            raise RuntimeError("replay broke")
+        self.replay_threads.append(threading.get_ident())
+        return [feeds["x"] * 2]
+
+
+class GraphThreadTest(unittest.TestCase):
+    """ONNX Runtime keeps a graph per thread and records it again on any new
+    thread. In 1.0.3 the live threads did that mid-stream, broke each other's
+    recordings and returned wrong masks and swaps (the real face flickering
+    through). Every replay must run on the thread that recorded it."""
+
+    def test_replays_from_any_thread_run_on_the_recording_thread(self):
+        graph = ProbeGraph()
+        self.addCleanup(graph.close)
+        self.assertNotEqual(graph.recorded_on, threading.get_ident())
+        outputs = []
+
+        def call(seed):
+            value = np.full((1, 4), seed, np.float32)
+            outputs.append((seed, graph.run({"x": value})[0]))
+
+        threads = [threading.Thread(target=call, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(2)
+        call(99)  # and from the test's own thread
+        self.assertEqual(len(graph.replay_threads), 9)
+        self.assertEqual(set(graph.replay_threads), {graph.recorded_on})
+        for seed, out in outputs:
+            np.testing.assert_array_equal(out, np.full((1, 4), seed * 2, np.float32))
+
+    def test_a_failed_replay_raises_in_the_caller(self):
+        graph = ProbeGraph(fail_replay=True)
+        self.addCleanup(graph.close)
+        with self.assertRaises(RuntimeError):
+            graph.run({"x": np.zeros((1, 4), np.float32)})
+
+    def test_a_failed_recording_raises_and_stops_the_thread(self):
+        before = threading.active_count()
+        with self.assertRaises(RuntimeError):
+            ProbeGraph(fail_record=True)
+        deadline = time.time() + 2
+        while threading.active_count() > before and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(threading.active_count(), before)
+
+    def test_create_returns_none_when_recording_fails(self):
+        original = cuda_graph.GraphSession
+        cuda_graph.GraphSession = lambda *a, **k: ProbeGraph(fail_record=True)
+        try:
+            self.assertIsNone(cuda_graph.create("probe.onnx", {}, label="probe"))
+        finally:
+            cuda_graph.GraphSession = original
+
+
 def _cuda_available():
     try:
         import onnxruntime as ort
@@ -178,14 +252,33 @@ def _cuda_available():
     return "CUDAExecutionProvider" in ort.get_available_providers()
 
 
+def _tiny_model(op):
+    """y = x*x (op) x, saved to a temp file."""
+    import tempfile
+
+    import onnx
+    from onnx import TensorProto, helper
+
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8])
+    nodes = [
+        helper.make_node("Mul", ["x", "x"], ["sq"]),
+        helper.make_node(op, ["sq", "x"], ["y"]),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "tiny", [x], [y]),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 8
+    path = os.path.join(tempfile.mkdtemp(), f"tiny_{op}.onnx")
+    onnx.save(model, path)
+    return path
+
+
 @unittest.skipUnless(_cuda_available(), "ONNX Runtime has no CUDA provider here")
 class RealGraphTest(unittest.TestCase):
-    def test_replay_matches_and_follows_new_inputs(self):
-        import tempfile
-
-        import onnx
-        from onnx import TensorProto, helper
-
+    @classmethod
+    def setUpClass(cls):
         # Make the CUDA DLLs that the app's run.py registers findable.
         nvidia = os.path.join(sys.prefix, "Lib", "site-packages", "nvidia")
         if os.path.isdir(nvidia):
@@ -195,29 +288,50 @@ class RealGraphTest(unittest.TestCase):
                     os.add_dll_directory(bin_dir)
                     os.environ["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
 
-        x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8])
-        y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8])
-        nodes = [
-            helper.make_node("Mul", ["x", "x"], ["sq"]),
-            helper.make_node("Add", ["sq", "x"], ["y"]),
-        ]
-        model = helper.make_model(
-            helper.make_graph(nodes, "tiny", [x], [y]),
-            opset_imports=[helper.make_opsetid("", 17)],
-        )
-        model.ir_version = 8
-        path = os.path.join(tempfile.mkdtemp(), "tiny.onnx")
-        onnx.save(model, path)
-
-        graph = cuda_graph.create(path, {"x": np.zeros((1, 8), np.float32)}, label="tiny")
+    def _graph(self, op):
+        graph = cuda_graph.create(_tiny_model(op), {"x": np.zeros((1, 8), np.float32)}, label="tiny")
         if graph is None:
             self.skipTest("CUDA graphs unavailable on this GPU/driver")
+        self.addCleanup(graph.close)
+        return graph
+
+    def test_replay_matches_and_follows_new_inputs(self):
+        graph = self._graph("Add")
         for seed in range(3):
             value = np.random.default_rng(seed).random((1, 8), dtype=np.float32)
             (out,) = graph.run({"x": value})
             np.testing.assert_allclose(out, value * value + value, rtol=1e-6)
         self.assertFalse(graph.accepts({"x": np.zeros((2, 8), np.float32)}))
         self.assertFalse(graph.accepts({"x": np.zeros((1, 8), np.float64)}))
+
+    def test_many_threads_on_two_graphs_stay_correct(self):
+        # Like live mode: detector, swap and mask models replayed from the
+        # worker and mask threads at once. 1.0.3 failed this ("operation not
+        # permitted when stream is capturing") or returned wrong results.
+        graphs = {"Add": self._graph("Add"), "Sub": self._graph("Sub")}
+        expect = {"Add": lambda v: v * v + v, "Sub": lambda v: v * v - v}
+        problems = []
+
+        def worker(seed):
+            rng = np.random.default_rng(seed)
+            for i in range(150):
+                op = "Add" if (seed + i) % 2 else "Sub"
+                value = rng.random((1, 8), dtype=np.float32)
+                try:
+                    (out,) = graphs[op].run({"x": value})
+                except Exception as error:
+                    problems.append(f"thread {seed}: {error}")
+                    return
+                if not np.allclose(out, expect[op](value), rtol=1e-5):
+                    problems.append(f"thread {seed}: wrong result from {op}")
+                    return
+
+        threads = [threading.Thread(target=worker, args=(s,)) for s in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(problems, [])
 
 
 if __name__ == "__main__":

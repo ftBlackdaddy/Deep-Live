@@ -22,10 +22,20 @@ other work fails too. So every recording holds ``GPU_LOCK`` exclusively, and
 model runs that could overlap one (graph replays, the plain sessions wrapped
 by ``SessionAdapter`` and ``LockedSession``) hold it shared. Shared holders
 don't block each other, so the swap and mask models still run in parallel.
+
+ONNX Runtime keeps a session's graph per thread: the first run on a thread
+that hasn't recorded it records it again, right there, outside the lock. In
+1.0.3 live mode called the models from its worker and mask threads, so they
+re-recorded mid-stream, broke each other, and gave wrong masks and swaps for
+some frames (parts of the real face flickering through). Now each
+GraphSession has one thread of its own that records the model once, at
+load, and does every replay; callers on any thread hand it their inputs.
 """
 
 from __future__ import annotations
 
+import os
+import queue
 import threading
 from contextlib import contextmanager
 from typing import Dict, List, Optional, Sequence
@@ -88,9 +98,38 @@ class GpuLock:
 GPU_LOCK = GpuLock()
 
 
+class _Job:
+    """One call handed to a GraphSession's thread."""
+
+    __slots__ = ("fn", "args", "done", "result", "error")
+
+    def __init__(self, fn, args) -> None:
+        self.fn = fn
+        self.args = args
+        self.done = threading.Event()
+        self.result = None
+        self.error = None
+
+    def execute(self) -> None:
+        try:
+            self.result = self.fn(*self.args)
+        except BaseException as error:  # handed back to the caller
+            self.error = error
+        self.done.set()
+
+    def wait(self):
+        self.done.wait()
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
 class GraphSession:
-    """One model, replayed as a CUDA graph. Thread-safe: replays share the
-    bound GPU buffers, so calls on one GraphSession are serialized."""
+    """One model, replayed as a CUDA graph on a thread of its own (see the
+    module docstring: a graph must only ever run on the thread that recorded
+    it). Thread-safe: callers on any thread queue their replays, which run
+    one at a time. Never create one while holding GPU_LOCK: its thread takes
+    the lock to record."""
 
     # ONNX Runtime does one regular run, then records on the next. Extra
     # runs make sure it is recorded (and cuDNN tuned) before live use.
@@ -98,12 +137,45 @@ class GraphSession:
 
     def __init__(self, model_path: str, example_feeds: Dict[str, np.ndarray],
                  session_options=None, device_id: int = 0) -> None:
+        self._inputs = {}
+        self._specs = {}
+        self.output_names: List[str] = []
+        self._jobs: "queue.SimpleQueue[Optional[_Job]]" = queue.SimpleQueue()
+        self._thread = threading.Thread(
+            target=self._serve, name=f"cuda-graph {os.path.basename(model_path)}", daemon=True
+        )
+        self._thread.start()
+        try:
+            self._call(self._record, model_path, example_feeds, session_options, device_id)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def thread(self) -> threading.Thread:
+        """The one thread that records and replays this graph."""
+        return self._thread
+
+    def _serve(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            job.execute()
+
+    def _call(self, fn, *args):
+        job = _Job(fn, args)
+        self._jobs.put(job)
+        return job.wait()
+
+    def close(self) -> None:
+        """Stop the replay thread (queued replays finish first)."""
+        self._jobs.put(None)
+
+    def _record(self, model_path, example_feeds, session_options, device_id) -> None:
         import onnxruntime as ort
 
         options = {"device_id": str(device_id), "enable_cuda_graph": "1"}
-        self._lock = threading.Lock()
-        self._inputs = {}
-        self._specs = {}
         with GPU_LOCK.exclusive():
             self._session = ort.InferenceSession(
                 model_path, session_options, providers=[("CUDAExecutionProvider", options)]
@@ -117,11 +189,18 @@ class GraphSession:
                 self._io.bind_ortvalue_input(name, buffer)
                 self._inputs[name] = buffer
                 self._specs[name] = (tuple(value.shape), value.dtype)
-            self.output_names: List[str] = [o.name for o in self._session.get_outputs()]
+            self.output_names = [o.name for o in self._session.get_outputs()]
             for name in self.output_names:
                 self._io.bind_output(name, "cuda", device_id)
             for _ in range(self._WARMUP_RUNS):
                 self._session.run_with_iobinding(self._io)
+
+    def _replay(self, feeds: Dict[str, np.ndarray]) -> List[np.ndarray]:
+        with GPU_LOCK.shared():
+            for name, value in feeds.items():
+                self._inputs[name].update_inplace(value)
+            self._session.run_with_iobinding(self._io)
+            return self._io.copy_outputs_to_cpu()
 
     def accepts(self, feeds: Dict[str, np.ndarray]) -> bool:
         """True if these inputs have the recorded names, shapes and types."""
@@ -137,11 +216,8 @@ class GraphSession:
             output_names: Optional[Sequence[str]] = None) -> List[np.ndarray]:
         """Replay with these inputs; returns the outputs as numpy arrays, in
         ``output_names`` order (all outputs when None)."""
-        with self._lock, GPU_LOCK.shared():
-            for name, value in feeds.items():
-                self._inputs[name].update_inplace(np.ascontiguousarray(value))
-            self._session.run_with_iobinding(self._io)
-            outputs = self._io.copy_outputs_to_cpu()
+        feeds = {name: np.ascontiguousarray(value) for name, value in feeds.items()}
+        outputs = self._call(self._replay, feeds)
         if output_names is None:
             return outputs
         by_name = dict(zip(self.output_names, outputs))

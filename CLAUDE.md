@@ -48,7 +48,7 @@ for games that block RegisterHotKey (`PressTracker`).
 | `modules/virtual_camera.py` | OBS Virtual Camera output (BGR→NV12, color ranges) |
 | `modules/video_capture.py` | Camera capture (DirectShow/MSMF on Windows) |
 | `modules/process_priority.py` | Live-mode boost so games don't slow it down: GPU scheduling priority (D3DKMT), CPU above normal, power throttling off; restores on disable. `LoadMonitor` sets `live_gpu_busy` when frames lag the camera (no Qt) |
-| `modules/cuda_graph.py` | Swap, detector, XSeg and BiSeNet replay as ONNX Runtime CUDA graphs (less time lost to a game holding the GPU). `GPU_LOCK`: recordings run alone, or they and other CUDA work fail |
+| `modules/cuda_graph.py` | Swap, detector, XSeg and BiSeNet replay as ONNX Runtime CUDA graphs (less time lost to a game holding the GPU). `GPU_LOCK`: recordings run alone, or they and other CUDA work fail. ORT keeps graphs per thread, so each `GraphSession` records and replays on its own thread; replaying from other threads re-recorded mid-stream and flickered the real face through (1.0.3) |
 | `modules/utilities.py` | ffmpeg (extract frames, encode, restore audio), temp folders, file type checks |
 | `modules/gpu_processing.py` | CUDA-accelerated OpenCV helpers with CPU fallback |
 | `modules/onnx_optimize.py` | CoreML graph passes (Apple Silicon only) |
