@@ -20,6 +20,11 @@ Arguments: `$ARGUMENTS`
    diffs of the files that matter. Uncommitted changes are part of the release.
    Check that nothing private is about to be committed (logs, face_library.json,
    personal paths, tokens). `.gitignore` covers the usual ones.
+   If the changes touch the live pipeline (models, sessions, CUDA graphs,
+   threads, masks, `face_swapper.py`, the live worker in `ui.py`), run
+   `venv\Scripts\python tools\check_footage.py` (the owner's recordings in
+   `test-footage/`, ~10 min; run it in the background) and don't publish
+   unless every line says OK. Report its lines in the confirmation.
 
 3. **Release notes.** Write short, user-facing Markdown bullets: what users will
    notice, not file names. Include any extra text the user passed in the arguments.

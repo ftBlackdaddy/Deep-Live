@@ -2173,6 +2173,7 @@ class _ProcessingWorker(QThread):
                             )
                     elif fp.NAME == "DLC.FACE-SWAPPER":
                         swapped_bboxes = []
+                        bad_before = getattr(fp, "bad_swaps", 0)
                         if modules.globals.many_faces and cached_many_faces:
                             result = temp_frame.copy()
                             for t_face in cached_many_faces:
@@ -2190,7 +2191,14 @@ class _ProcessingWorker(QThread):
                             ):
                                 swapped_bboxes.append(cached_target_face.bbox.astype(int))
                         temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
-                        swapped = bool(swapped_bboxes) and _swap_possible(source_image)
+                        # A face the model failed on was left unswapped:
+                        # treat the frame as not swapped, so the no-swap
+                        # fallback hides it.
+                        swapped = (
+                            bool(swapped_bboxes)
+                            and _swap_possible(source_image)
+                            and getattr(fp, "bad_swaps", 0) == bad_before
+                        )
                     else:
                         temp_frame = fp.process_frame(source_image, temp_frame)
             else:

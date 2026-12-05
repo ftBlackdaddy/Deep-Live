@@ -7,7 +7,8 @@ github.com/ftBlackdaddy/Deep-Live with a Windows installer and in-app updates.
 ## Read less
 
 - Skip: `venv/ models/ media/ logs/ backup_before_redesign/ installer/build/ dist/
-  installer/wheels/ locales/` (translations) and `installer/constraints.txt` (generated).
+  installer/wheels/ locales/ test-footage/` (translations, private videos) and
+  `installer/constraints.txt` (generated).
 - `modules/ui.py` (2.9k lines) and `face_swapper.py` (1.7k) are big: use the
   indexes below and Read with offset/limit. Line numbers drift; confirm with
   `grep -n "# ──" modules/ui.py` or `grep -n "^def " <file>`.
@@ -60,6 +61,7 @@ for games that block RegisterHotKey (`PressTracker`).
 | `modules/processors/frame/core.py` | Loads frame processors, runs them over frames (threads) |
 | `modules/processors/frame/face_swapper.py` | inswapper swap, paste-back, masks (index below) |
 | `modules/processors/frame/face_occluder.py` | Occlusion masks (xseg_1 + bisenet): hands, mics, real mouth |
+| `modules/processors/frame/inswapper_fp16.py` | Repairs `inswapper_128_fp16.onnx` once into `inswapper_128_fp16_rt.onnx`: 4 of its instance-norm means ran in fp16 and overflowed on CUDA → NaN → black face (some source images always, others on smiles). Same speed, matches fp32. A NaN swap is never pasted: `face_swapper.bad_swaps` makes the live worker show the no-swap fallback |
 | `modules/processors/frame/face_enhancer*.py`, `_onnx_enhancer.py` | GFPGAN / GPEN-256 / GPEN-512 enhancers (ONNX) |
 | `installer/DeepLiveCam.iss` | Inno Setup script: files, shortcuts, update mode, uninstall. Never change `AppId` |
 | `installer/setup_runtime.py` | Runs at install: venv, pip (progress protocol `@@STEP/@@DETAIL/@@PCT/@@ERROR`), ffmpeg, models. ASCII output only |
@@ -68,6 +70,7 @@ for games that block RegisterHotKey (`PressTracker`).
 | `installer/make_artwork.py`, `installer/assets/` | Wizard images |
 | `tools/release.ps1` | Publishes a release (see RELEASING.md) |
 | `tools/benchmark_pipeline.py` | Webcam pipeline timing, no UI |
+| `tools/check_footage.py`, `test-footage/` | The owner's recordings (private, gitignored) through the real live worker, live vs plain sessions: fails on black faces, model NaN, or live differing from plain. Run before releasing pipeline changes |
 | `tests/` | unittest suites, one file per area |
 
 ## modules/ui.py index (approximate lines)
@@ -109,6 +112,7 @@ for games that block RegisterHotKey (`PressTracker`).
 venv\Scripts\python run.py                      # dev app with console output
 $env:QT_QPA_PLATFORM='offscreen'; venv\Scripts\python -m unittest discover -s tests
 venv\Scripts\python -m compileall -q run.py launcher.pyw modules installer tools
+venv\Scripts\python tools\check_footage.py      # swap on real footage (~10 min), every line OK
 .\installer\build.ps1 -Version 1.0.0 -BuildDir D:\DeepLiveCam-build -OutDir D:\DeepLiveCam-build\dist
 ```
 

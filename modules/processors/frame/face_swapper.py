@@ -18,7 +18,7 @@ from modules.utilities import (
 from modules.cluster_analysis import find_closest_centroid
 from modules.gpu_processing import gpu_gaussian_blur, gpu_sharpen, gpu_add_weighted, gpu_resize
 from modules.platform_info import OPENVINO_PROVIDER_CONFIG
-from modules.processors.frame import face_occluder
+from modules.processors.frame import face_occluder, inswapper_fp16
 from insightface.utils import face_align
 import os
 from collections import deque
@@ -256,6 +256,10 @@ def get_face_swapper() -> Any:
                 if not os.path.exists(model_path):
                     update_status(f"No inswapper model found in {models_dir}.", NAME)
                     return None
+            # The fp16 model as downloaded turns some faces black (NaN on
+            # CUDA); use the repaired copy. See inswapper_fp16.py.
+            if os.path.basename(model_path) == inswapper_fp16.SOURCE_FILE:
+                model_path = inswapper_fp16.prepare(model_path)
             # On Apple Silicon, rewrite Pad(reflect) → Slice+Concat so
             # CoreML can run the entire model in a single partition on
             # the Neural Engine instead of bouncing between CPU and ANE.
@@ -420,8 +424,28 @@ def _run_swap(face_swapper: Any, frame: Frame, M: np.ndarray, source_face: Face)
         face_swapper.output_names,
         {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent},
     )[0]
+    if not np.isfinite(pred).all():
+        # NaN would paste a black face. Report it instead (see bad_swaps).
+        _note_bad_swap()
+        return None
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     return np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
+
+
+# How many swaps the model returned NaN for. The live worker compares it
+# before and after a frame, and shows the no-swap fallback (e.g. the frozen
+# last frame) for a frame where a swap failed, instead of the real face.
+bad_swaps = 0
+_bad_swap_logged = False
+
+
+def _note_bad_swap() -> None:
+    global bad_swaps, _bad_swap_logged
+    bad_swaps += 1
+    if not _bad_swap_logged:
+        _bad_swap_logged = True
+        print(f"[{NAME}] The swap model returned an invalid face (NaN); "
+              "frames where that happens are not swapped.", flush=True)
 
 def _init_cuda_graph_session(model_path: str, swapper) -> None:
     """Replay the swap model as a CUDA graph (inswapper's inputs are always
@@ -587,6 +611,8 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
 
         alpha = mask_job.result() if mask_job is not None else None
         mask_job = None
+        if bgr_fake is None:  # the model returned NaN (counted in bad_swaps)
+            return original_frame
 
         # Pass a dummy aimg with correct shape — _fast_paste_back only uses aimg.shape
         # to create the white mask. Avoids redundant norm_crop2 (~0.6ms).

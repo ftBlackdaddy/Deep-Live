@@ -35,6 +35,9 @@ face_library.json
 face_library.json.tmp
 backup_before_redesign/
 logs/
+# The owner's webcam recordings for checking swaps before a release
+# (tools/check_footage.py). Private: never commit them.
+/test-footage/
 
 # Windows installer build output (installer/build.ps1, tools/release.ps1)
 /dist/
