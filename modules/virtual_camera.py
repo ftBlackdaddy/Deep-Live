@@ -14,7 +14,7 @@ BGR -> NV12 conversion ourselves, in whichever flavor the user picks, instead
 of letting pyvirtualcam always use Rec. 601 limited.
 """
 
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 import cv2
 import numpy as np
@@ -33,6 +33,10 @@ COLOR_MODES = [
 ]
 COLOR_MODE_VALUES = [value for value, _label in COLOR_MODES]
 DEFAULT_COLOR_MODE = "rec601_limited"
+
+# A frame that can't be sent is skipped. This many in a row, about a second,
+# mean that the camera is gone.
+GIVE_UP_AFTER = 30
 
 _MATRICES: Dict[str, np.ndarray] = {}
 
@@ -90,13 +94,17 @@ def bgr_to_nv12(bgr: np.ndarray, mode: str = DEFAULT_COLOR_MODE) -> np.ndarray:
 
 
 class VirtualCameraOutput:
-    def __init__(self, fps: float):
+    def __init__(self, fps: float, tell: Callable[[str], None] = lambda problem: None):
+        """``tell`` gets a line for the user if the camera can't be used."""
         self._fps = max(1.0, float(fps or 30))
+        self._tell = tell
         self._cam: Optional["pyvirtualcam.Camera"] = None
         self._size = None
+        self._failed = 0  # frames in a row that could not be sent
         self._disabled = pyvirtualcam is None
         if self._disabled:
             print("[virtualcam] pyvirtualcam not installed; virtual camera off.")
+            tell("OBS Virtual Camera is not available: pyvirtualcam is not installed")
 
     def send(self, bgr_frame: np.ndarray, color_mode: str = DEFAULT_COLOR_MODE) -> None:
         if self._disabled or bgr_frame is None:
@@ -119,13 +127,22 @@ class VirtualCameraOutput:
             except Exception as error:
                 print(f"[virtualcam] Could not start virtual camera: {error}")
                 self._disabled = True
+                self._tell(
+                    "OBS Virtual Camera could not start. Is OBS Studio installed, "
+                    "and its own virtual camera stopped?"
+                )
                 return
         try:
             self._cam.send(bgr_to_nv12(bgr_frame, color_mode))
+            self._failed = 0
         except Exception as error:
+            self._failed += 1
+            if self._failed < GIVE_UP_AFTER:
+                return
             print(f"[virtualcam] Send failed, disabling: {error}")
             self.close()
             self._disabled = True
+            self._tell(f"OBS Virtual Camera stopped: {error}")
 
     def close(self) -> None:
         if self._cam is not None:

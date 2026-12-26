@@ -47,6 +47,10 @@ the full 30:
 - Lighten the live load: camera resolution 1280 x 720 instead of 1920 x 1080,
   detection size 320, or *Real mouth* off.
 
+Without a fast graphics card, try **Live > Performance > Smooth motion** with the
+masks on the Enhance tab turned off: the face then follows you at once, and its
+expression a moment later.
+
 Face hotkeys work while a game has focus, including games that block normal
 Windows hotkeys during a match.
 
@@ -384,19 +388,22 @@ python run.py --execution-provider openvino
 
 **1. Image/Video Mode**
 
--   Execute `python run.py`.
--   Choose a source face image and a target image/video.
--   Click "Start".
--   The output will be saved in a directory named after the target video.
+-   Start Deep-Live-Cam (installed from source: `python run.py`).
+-   Add a face on the left and click it.
+-   On the **File** tab, drop in an image or video, or choose one.
+-   Click **Swap faces in file** and choose where to save it. You see the progress
+    and can cancel at any time.
 
 **2. Webcam Mode**
 
--   Execute `python run.py`.
--   Select a source face image.
--   Click "Live".
--   Wait for the preview to appear (10-30 seconds).
--   Use a screen capture tool like OBS to stream.
--   To change the face, select a new source image.
+-   Start Deep-Live-Cam (installed from source: `python run.py`).
+-   Add a face on the left and click it.
+-   Choose your camera on the **Live** tab and click **Go Live**. The first start
+    takes a few seconds.
+-   To use the picture in Zoom, Discord, OBS and other apps, turn on **OBS Virtual
+    Camera** ([OBS Studio](https://obsproject.com) must be installed) and pick that
+    camera there.
+-   To change the face, click another one or press its hotkey.
 
 ## Download all models in this huggingface link
 - [**Download models here**](https://huggingface.co/hacksider/deep-live-cam/tree/main)

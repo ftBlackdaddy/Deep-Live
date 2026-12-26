@@ -1,6 +1,6 @@
 # Uses ONNX Runtime for GFPGAN face enhancement (no torch/gfpgan dependency)
 
-from typing import Any, List
+from typing import Any, List, Optional
 import cv2
 import threading
 import numpy as np
@@ -12,7 +12,6 @@ import modules.globals
 import modules.processors.frame.core
 from modules import imread_unicode, imwrite_unicode
 from modules.core import update_status
-from modules.face_analyser import get_many_faces
 from modules.typing import Frame, Face
 from modules.utilities import (
     is_image,
@@ -63,10 +62,19 @@ def pre_start() -> bool:
     ):
         update_status("Select an image or video for target path.", NAME)
         return False
+    try:
+        get_enhancer()  # say so now, not once per frame
+    except Exception as error:
+        update_status(f"The enhancer can't be used: {error}", NAME)
+        return False
     return True
 
 
-def get_face_enhancer() -> onnxruntime.InferenceSession:
+def is_loaded() -> bool:
+    return FACE_ENHANCER is not None
+
+
+def get_enhancer() -> onnxruntime.InferenceSession:
     """
     Initializes and returns the GFPGAN ONNX Runtime inference session,
     using the execution providers configured in modules.globals.
@@ -124,37 +132,26 @@ def get_face_enhancer() -> onnxruntime.InferenceSession:
     return FACE_ENHANCER
 
 
-def _align_face(
-    frame: Frame, landmarks_5: np.ndarray, output_size: int
-) -> tuple:
-    """
-    Align and crop a face from the frame using 5-point landmarks and the
-    standard FFHQ template.
-
-    Returns:
-        (aligned_face, affine_matrix) or (None, None) on failure.
-    """
+def _face_alignment(landmarks_5: np.ndarray, output_size: int) -> Optional[np.ndarray]:
+    """Similarity transform (rotation, scale, shift) from the frame to the
+    standard FFHQ template, by 5 landmarks. None if there is no fit."""
     # Scale the 512-base template to the desired output size
-    scale = output_size / 512.0
-    template = FFHQ_TEMPLATE_512 * scale
-
-    # Estimate a similarity transform (4 DOF: rotation, scale, tx, ty)
+    template = FFHQ_TEMPLATE_512 * (output_size / 512.0)
     affine_matrix, _ = cv2.estimateAffinePartial2D(
         landmarks_5, template, method=cv2.LMEDS
     )
-    if affine_matrix is None:
-        return None, None
+    return affine_matrix
 
-    # Warp the face to the aligned position
-    aligned_face = cv2.warpAffine(
+
+def _align_face(frame: Frame, affine_matrix: np.ndarray, output_size: int) -> np.ndarray:
+    """Cut the face out of the frame in its aligned position."""
+    return cv2.warpAffine(
         frame,
         affine_matrix,
         (output_size, output_size),
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(135, 133, 132),
     )
-
-    return aligned_face, affine_matrix
 
 
 _HAS_TORCH_CUDA = False
@@ -278,29 +275,44 @@ def _postprocess_face(output: np.ndarray) -> np.ndarray:
     return face[:, :, ::-1].copy()  # RGB -> BGR
 
 
-# Cache for temporal enhancement skipping in live mode.
-# GFPGAN output barely changes between consecutive frames (same face,
-# same position), so we run inference every _ENH_INTERVAL frames and
-# reuse the cached enhanced face + affine matrix in between.
+# Live mode, one face: a face barely changes from one frame to the next, so
+# GFPGAN runs on every _ENH_INTERVAL-th frame and its result is pasted again,
+# at the face's current position, on the frames between.
 _enh_live_cache: dict = {
     'enhanced_bgr': None,
-    'affine_matrix': None,
-    'align_size': 0,
+    'landmarks': None,  # where the face was when it was enhanced
     'frame_count': 0,
 }
 _ENH_INTERVAL = 2  # run inference every N frames, paste cached result otherwise
 
 
-def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
-    """Enhances all faces in a frame using the GFPGAN ONNX model.
+def reset_live_cache() -> None:
+    """Forget the last enhanced face. The live worker calls this when the
+    next frame shows another face: a new source, the real camera, a failed
+    swap, or nobody."""
+    _enh_live_cache.update(enhanced_bgr=None, landmarks=None, frame_count=0)
+
+
+def _is_same_face(before: np.ndarray, now: np.ndarray) -> bool:
+    """Whether two sets of key points can be one face, a frame apart."""
+    size_before = float(np.linalg.norm(np.ptp(before, axis=0)))
+    size_now = float(np.linalg.norm(np.ptp(now, axis=0)))
+    if not size_before or not size_now or not 0.8 < size_now / size_before < 1.25:
+        return False
+    moved = float(np.linalg.norm(now.mean(axis=0) - before.mean(axis=0)))
+    return moved < 0.5 * size_before
+
+
+def enhance_face(temp_frame: Frame, detected_faces=None, live: bool = False) -> Frame:
+    """Enhances the swapped face(s) in a frame using the GFPGAN ONNX model.
 
     Args:
-        detected_faces: Pre-detected face list. When provided, skips
-            the internal detection call (saves ~15-20ms per frame).
-            Also enables temporal caching — inference runs every
-            _ENH_INTERVAL frames, reusing the cached result otherwise.
+        detected_faces: Faces already found in this frame ([] = none), so
+            they aren't searched for again (saves ~15-20ms per frame).
+        live: Frames follow each other in real time: with a single face,
+            enhance only every _ENH_INTERVAL-th frame (see _enh_live_cache).
     """
-    session = get_face_enhancer()
+    session = get_enhancer()
 
     # Determine model input resolution from the session metadata
     input_info = session.get_inputs()[0]
@@ -313,23 +325,16 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
     except (ValueError, TypeError, IndexError):
         align_size = 512
 
-    # Use pre-detected faces if available, otherwise detect
-    faces = detected_faces if detected_faces is not None else get_many_faces(temp_frame)
+    from modules.processors.frame._onnx_enhancer import faces_to_enhance
+
+    faces = faces_to_enhance(temp_frame, detected_faces)
     if not faces:
         return temp_frame
 
-    # Temporal caching: only available when faces are pre-detected (live mode)
-    # AND we're in single-face mode — the cache holds exactly one enhancement,
-    # so reusing it in many_faces mode would paste the same face onto every
-    # detected target.
-    many_faces_mode = getattr(modules.globals, "many_faces", False)
-    use_cache = detected_faces is not None and not many_faces_mode
+    # The cache holds exactly one enhanced face, so it is for one face only.
+    use_cache = live and len(faces) == 1
     if use_cache:
         _enh_live_cache['frame_count'] += 1
-        run_inference_this_frame = (_enh_live_cache['frame_count'] % _ENH_INTERVAL == 0
-                                   or _enh_live_cache['enhanced_bgr'] is None)
-    else:
-        run_inference_this_frame = True
 
     for face in faces:
         if not hasattr(face, "kps") or face.kps is None:
@@ -339,14 +344,18 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
         if landmarks_5.shape[0] < 5:
             continue
 
-        if run_inference_this_frame:
-            aligned_face, affine_matrix = _align_face(
-                temp_frame, landmarks_5, output_size=align_size
-            )
-            if aligned_face is None or affine_matrix is None:
-                continue
+        affine_matrix = _face_alignment(landmarks_5, align_size)
+        if affine_matrix is None:
+            continue
 
+        if not (
+            use_cache
+            and _enh_live_cache['enhanced_bgr'] is not None
+            and _enh_live_cache['frame_count'] % _ENH_INTERVAL != 0
+            and _is_same_face(_enh_live_cache['landmarks'], landmarks_5)
+        ):
             try:
+                aligned_face = _align_face(temp_frame, affine_matrix, align_size)
                 with THREAD_SEMAPHORE:
                     from modules.processors.frame._onnx_enhancer import (
                         run_inference,
@@ -366,8 +375,8 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
                 # Cache for reuse on next frame
                 if use_cache:
                     _enh_live_cache['enhanced_bgr'] = enhanced_bgr
-                    _enh_live_cache['affine_matrix'] = affine_matrix
-                    _enh_live_cache['align_size'] = align_size
+                    _enh_live_cache['landmarks'] = landmarks_5
+                    _enh_live_cache['frame_count'] = 0
 
                 _paste_back(
                     temp_frame, enhanced_bgr, affine_matrix, output_size=align_size
@@ -376,16 +385,10 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
                 print(f"{NAME}: Error enhancing a face: {e}")
                 continue
         else:
-            # Reuse cached enhanced face — just paste back onto current frame
-            cached = _enh_live_cache
-            if cached['enhanced_bgr'] is not None:
-                _paste_back(
-                    temp_frame, cached['enhanced_bgr'],
-                    cached['affine_matrix'],
-                    output_size=cached['align_size'],
-                )
-        if not many_faces_mode:
-            break  # single-face live mode — only process first face
+            _paste_back(
+                temp_frame, _enh_live_cache['enhanced_bgr'], affine_matrix,
+                output_size=align_size,
+            )
 
     return temp_frame
 
@@ -394,6 +397,12 @@ def process_frame(source_face: Face | None, temp_frame: Frame,
                    detected_faces=None) -> Frame:
     """Processes a frame: enhances face if detected."""
     return enhance_face(temp_frame, detected_faces=detected_faces)
+
+
+def process_live_frame(temp_frame: Frame, detected_faces: list) -> Frame:
+    """process_frame for the live worker: enhances every other frame and
+    reuses the result in between."""
+    return enhance_face(temp_frame, detected_faces=detected_faces, live=True)
 
 
 def process_frame_v2(temp_frame: Frame, detected_faces=None) -> Frame:
@@ -431,15 +440,16 @@ def process_frames(
 
 def process_image(
     source_path: str | None, target_path: str, output_path: str
-) -> None:
-    """Processes a single image file."""
+) -> bool:
+    """True if the output was written; otherwise the status line says why not."""
     target_frame = imread_unicode(target_path)
     if target_frame is None:
-        print(f"{NAME}: Error: Failed to read target image {target_path}")
-        return
-    result_frame = process_frame(None, target_frame)
-    imwrite_unicode(output_path, result_frame)
-    print(f"{NAME}: Enhanced image saved to {output_path}")
+        update_status(f"Could not read the image: {target_path}", NAME)
+        return False
+    if not imwrite_unicode(output_path, process_frame(None, target_frame)):
+        update_status(f"Could not write the image: {output_path}", NAME)
+        return False
+    return True
 
 
 def process_video(

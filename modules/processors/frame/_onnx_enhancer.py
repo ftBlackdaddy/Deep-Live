@@ -14,6 +14,7 @@ import numpy as np
 import onnxruntime
 
 import modules.globals
+from modules.face_analyser import get_many_faces, get_one_face
 from modules.platform_info import OPENVINO_PROVIDER_CONFIG
 
 IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
@@ -130,9 +131,10 @@ def create_onnx_session(model_path: str) -> onnxruntime.InferenceSession:
     from modules.cuda_graph import GPU_LOCK, cuda_selected
 
     if cuda_selected(providers):
-        # Loading allocates GPU memory: keep it clear of a CUDA graph
-        # recording on another thread (modules/cuda_graph.py).
-        with GPU_LOCK.exclusive():
+        # Loading must not overlap a CUDA graph recording on another thread
+        # (modules/cuda_graph.py). Beside normal runs it's safe, so live mode
+        # goes on meanwhile.
+        with GPU_LOCK.shared():
             return onnxruntime.InferenceSession(
                 model_path, sess_options=session_options, providers=providers,
             )
@@ -216,13 +218,47 @@ def _get_face_affine(face: Any, input_size: int):
     return M, inv_M
 
 
+def faces_to_enhance(frame: np.ndarray, detected_faces=None) -> list:
+    """The faces an enhancer works on: all of them when every face (or each
+    mapped one) is swapped, else only the leftmost, the one the swapper picks.
+
+    ``detected_faces``: the faces already found in this frame ([] = none).
+    None looks for them here.
+    """
+    if detected_faces is None:
+        detected_faces = get_many_faces(frame) or []
+    if modules.globals.many_faces or modules.globals.map_faces or len(detected_faces) < 2:
+        return list(detected_faces)
+    return [get_one_face(frame, detected_faces)]
+
+
+_blend_masks: dict = {}
+
+
+def _blend_mask(size: int) -> np.ndarray:
+    """Opaque square with feathered edges (uint8), cached per size."""
+    mask = _blend_masks.get(size)
+    if mask is None:
+        mask = np.ones((size, size), dtype=np.float32)
+        border = max(1, size // 16)
+        ramp = np.linspace(0, 1, border, dtype=np.float32)
+        mask[:border, :] = ramp[:, np.newaxis]
+        mask[-border:, :] = ramp[::-1, np.newaxis]
+        mask[:, :border] = np.minimum(mask[:, :border], ramp[np.newaxis, :])
+        mask[:, -border:] = np.minimum(mask[:, -border:], ramp[np.newaxis, ::-1])
+        mask = np.round(mask * 255.0).astype(np.uint8)
+        _blend_masks[size] = mask
+    return mask
+
+
 def enhance_face_onnx(
     frame: np.ndarray,
     face: Any,
     session: onnxruntime.InferenceSession,
     input_size: int,
 ) -> np.ndarray:
-    """Enhance a single face in the frame using an ONNX face restoration model."""
+    """Enhance a single face in the frame using an ONNX face restoration
+    model. Changes ``frame`` in place and returns it."""
     M, inv_M = _get_face_affine(face, input_size)
     if M is None:
         return frame
@@ -238,25 +274,27 @@ def enhance_face_onnx(
         output = run_inference(session, input_name, blob)
     enhanced = postprocess_face(output)
 
-    # Create mask for blending (feathered edges)
-    mask = np.ones((input_size, input_size), dtype=np.float32)
-    border = max(1, input_size // 16)
-    mask[:border, :] = np.linspace(0, 1, border)[:, np.newaxis]
-    mask[-border:, :] = np.linspace(1, 0, border)[:, np.newaxis]
-    mask[:, :border] = np.minimum(mask[:, :border], np.linspace(0, 1, border)[np.newaxis, :])
-    mask[:, -border:] = np.minimum(mask[:, -border:], np.linspace(1, 0, border)[np.newaxis, :])
-
+    # Blend only the part of the frame the face covers. Doing the whole
+    # frame took 95 ms per face at 1080p, more than the model itself.
     h, w = frame.shape[:2]
-    warped_enhanced = cv2.warpAffine(
-        enhanced, inv_M, (w, h),
-        flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0),
+    corners = np.array([[0, 0], [input_size, 0], [input_size, input_size], [0, input_size]],
+                       dtype=np.float64)
+    reach = corners @ inv_M[:, :2].T + inv_M[:, 2]
+    x1, y1 = np.maximum(np.floor(reach.min(axis=0)).astype(int) - 1, 0)
+    x2, y2 = np.minimum(np.ceil(reach.max(axis=0)).astype(int) + 2, (w, h))
+    if x2 <= x1 or y2 <= y1:
+        return frame
+    to_crop = inv_M.copy()
+    to_crop[:, 2] -= (x1, y1)
+    size = (int(x2 - x1), int(y2 - y1))
+    warped = cv2.warpAffine(enhanced, to_crop, size, flags=cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_REPLICATE)
+    alpha = cv2.warpAffine(_blend_mask(input_size), to_crop, size,
+                           flags=cv2.INTER_LINEAR, borderValue=0)
+    alpha = cv2.merge([alpha, alpha, alpha])
+    region = frame[y1:y2, x1:x2]
+    frame[y1:y2, x1:x2] = cv2.add(
+        cv2.multiply(warped, alpha, scale=1.0 / 255.0),
+        cv2.multiply(region, 255 - alpha, scale=1.0 / 255.0),
     )
-    warped_mask = cv2.warpAffine(
-        mask, inv_M, (w, h),
-        flags=cv2.INTER_LINEAR, borderValue=0,
-    )
-
-    mask_3ch = warped_mask[:, :, np.newaxis]
-    result = (warped_enhanced.astype(np.float32) * mask_3ch +
-              frame.astype(np.float32) * (1.0 - mask_3ch))
-    return np.clip(result, 0, 255).astype(np.uint8)
+    return frame

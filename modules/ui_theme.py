@@ -88,6 +88,8 @@ QLabel#rowTitle { font-size: 13px; }
 QLabel#rowDesc { color: $faint; font-size: 11px; }
 QLabel#valueLabel { color: $accent_text; font-size: 12px; font-weight: 600; }
 QLabel#hint { color: $faint; font-size: 11px; }
+QLabel#rowTitle:disabled, QLabel#valueLabel:disabled { color: $faint; }
+QLabel#lockedHint { color: $accent_text; font-size: 12px; }
 QLabel#emptyState { color: $faint; font-size: 13px; }
 QFrame#divider { background: $border; max-height: 1px; min-height: 1px; border: none; }
 
@@ -209,6 +211,8 @@ QSlider::handle:horizontal {
     border-radius: 8px; border: 3px solid $accent;
 }
 QSlider::handle:horizontal:hover { border-color: $accent_hover; }
+QSlider::sub-page:horizontal:disabled { background: $faint; }
+QSlider::handle:horizontal:disabled { background: $dim; border-color: $faint; }
 
 QScrollArea { border: none; background: transparent; }
 QScrollArea > QWidget > QWidget { background: transparent; }

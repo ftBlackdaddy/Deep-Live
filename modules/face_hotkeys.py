@@ -189,7 +189,8 @@ class FaceLibrary:
             return
         faces = []
         seen_ids = set()
-        for raw in data.get("faces", []):
+        saved = data.get("faces")
+        for raw in saved if isinstance(saved, list) else []:
             if not isinstance(raw, dict) or not isinstance(raw.get("path"), str):
                 continue
             face_id = str(raw.get("id") or uuid.uuid4().hex[:8])

@@ -1,41 +1,86 @@
 import glob
+import json
 import mimetypes
 import os
 import shutil
 import subprocess
+import tempfile
 import urllib
 from pathlib import Path
-from typing import List, Any
+from typing import Any, List, Optional
 from tqdm import tqdm
 
 import modules.globals
+from modules import file_job
 from modules.model_downloader import _ssl_context
 
 TEMP_FILE = "temp.mp4"
 TEMP_DIRECTORY = "temp"
+DEFAULT_FPS = 30.0
+
+# H.264 and H.265 (4:2:0) need an even width and height: drop the odd row or
+# column, or encoding a 641x361 clip fails outright.
+EVEN_SIZE_FILTER = "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+
+
+def log_tail(log, limit: int = 1500) -> str:
+    """The end of an ffmpeg log file. A damaged video can fill megabytes."""
+    size = log.seek(0, os.SEEK_END)
+    log.seek(max(0, size - limit))
+    return log.read().decode(errors="ignore").strip()
 
 
 def run_ffmpeg(args: List[str]) -> bool:
-    """Run ffmpeg with hardware acceleration and optimized settings."""
+    """Run ffmpeg to the end. Raises file_job.Cancelled if the user cancels."""
     commands = [
         "ffmpeg",
         "-hide_banner",
+        "-nostdin",
         "-hwaccel", "auto",  # Auto-detect hardware acceleration
-        "-hwaccel_output_format", "auto",  # Use hardware format when possible
         "-threads", str(modules.globals.execution_threads or 0),  # 0 = auto-detect optimal thread count
         "-loglevel", modules.globals.log_level,
     ]
     commands.extend(args)
-    try:
-        subprocess.check_output(commands, stderr=subprocess.STDOUT)
-        return True
-    except subprocess.CalledProcessError as error:
-        output = error.output.decode(errors="ignore").strip()
+    with tempfile.TemporaryFile() as log:
+        try:
+            process = subprocess.Popen(
+                commands, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        except OSError as error:
+            print(f"ffmpeg execution failed: {error}")
+            return False
+        try:
+            while True:
+                try:
+                    code = process.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    file_job.check()
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        if code == 0:
+            return True
+        output = log_tail(log)
         if output:
             print(output)
-    except Exception as error:
-        print(f"ffmpeg execution failed: {error}")
     return False
+
+
+def resample_filter(fps: float) -> str:
+    """Exactly ``fps`` frames per second of video time, by repeating or
+    dropping frames, so the result plays at the original speed whatever the
+    source's rate. It starts at time 0, so sound stays in sync when a file's
+    video starts later than its sound."""
+    return f"fps=fps={fps}:start_time=0"
+
+
+def _parse_rate(text: str) -> Optional[float]:
+    try:
+        numerator, denominator = map(int, text.split("/"))
+        return numerator / denominator or None
+    except (ValueError, ZeroDivisionError):
+        return None
 
 
 def detect_fps(target_path: str) -> float:
@@ -46,38 +91,53 @@ def detect_fps(target_path: str) -> float:
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=r_frame_rate",
+        "stream=r_frame_rate,avg_frame_rate",
         "-of",
         "default=noprint_wrappers=1:nokey=1",
         target_path,
     ]
     try:
-        output = subprocess.check_output(command, encoding="utf-8").strip().split("/")
-        numerator, denominator = map(int, output)
-        return numerator / denominator
-    except (
-        subprocess.CalledProcessError,
-        OSError,
-        UnicodeDecodeError,
-        ValueError,
-        ZeroDivisionError,
-    ):
-        pass
-    return 30.0
+        lines = subprocess.check_output(command, encoding="utf-8").split()
+    except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
+        return DEFAULT_FPS
+    nominal, average = ([_parse_rate(line) for line in lines[:2]] + [None, None])[:2]
+    # The nominal rate is the finest one that fits every time stamp. For
+    # variable-rate files (some screen recordings) that can be 1000 fps.
+    if nominal and average and nominal > 120 and nominal > average * 1.5:
+        nominal = average
+    return nominal or average or DEFAULT_FPS
 
 
-def extract_frames(target_path: str) -> None:
-    """Extract frames with hardware acceleration and optimized settings."""
-    temp_directory_path = get_temp_directory_path(target_path)
-    
-    # Write a contiguous image sequence so the later "%04d.png" input pattern
-    # used during encoding can consume every frame reliably.
-    run_ffmpeg(
+def output_fps(target_path: str) -> float:
+    """Frame rate of the finished video: the source's own, or at most 30 with
+    "Keep original FPS" off (less to process)."""
+    fps = detect_fps(target_path)
+    return fps if modules.globals.keep_fps else min(fps, DEFAULT_FPS)
+
+
+def _frame_files(target_path: str) -> str:
+    """ffmpeg's name for a video's 0001.png, 0002.png, ... A % in the folder's
+    own name would count as part of the number: ffmpeg then wrote one frame
+    and stopped."""
+    return os.path.join(get_temp_directory_path(target_path).replace("%", "%%"), "%04d.png")
+
+
+def extract_frames(target_path: str, fps: float) -> bool:
+    """Write the video's frames as 0001.png, 0002.png, ... at ``fps``. Encode
+    them at the same rate, or the video plays too fast or too slow. Returns
+    False if some may be missing, for example because the disk is full."""
+    # Frames kept from an earlier run would end up behind this run's.
+    for old in get_temp_frame_paths(target_path):
+        os.remove(old)
+
+    # The fps filter makes the rate constant, so ffmpeg neither repeats nor
+    # drops frames of its own accord and needs no -vsync (removed in ffmpeg 9).
+    return run_ffmpeg(
         [
             "-i", target_path,
-            "-vf", "format=rgb24",  # Use video filter for format conversion (faster)
-            "-vsync", "0",  # Prevent frame duplication
-            os.path.join(temp_directory_path, "%04d.png"),
+            "-vf", f"{resample_filter(fps)},format=rgb24",
+            "-y",
+            _frame_files(target_path),
         ]
     )
 
@@ -85,8 +145,7 @@ def extract_frames(target_path: str) -> None:
 def create_video(target_path: str, fps: float = 30.0) -> bool:
     """Create video with hardware-accelerated encoding and optimized settings."""
     temp_output_path = get_temp_output_path(target_path)
-    temp_directory_path = get_temp_directory_path(target_path)
-    
+
     # Determine optimal encoder based on available hardware
     encoder = modules.globals.video_encoder
     encoder_options = []
@@ -156,7 +215,7 @@ def create_video(target_path: str, fps: float = 30.0) -> bool:
     # Build ffmpeg command
     ffmpeg_args = [
         "-r", str(fps),
-        "-i", os.path.join(temp_directory_path, "%04d.png"),
+        "-i", _frame_files(target_path),
         "-c:v", encoder,
     ]
     
@@ -167,7 +226,7 @@ def create_video(target_path: str, fps: float = 30.0) -> bool:
     ffmpeg_args.extend([
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",  # Enable fast start for web playback
-        "-vf", "colorspace=bt709:iall=bt601-6-625:fast=1",
+        "-vf", f"{EVEN_SIZE_FILTER},colorspace=bt709:iall=bt601-6-625:fast=1",
         "-y",
         temp_output_path,
     ])
@@ -181,13 +240,13 @@ def create_video(target_path: str, fps: float = 30.0) -> bool:
         fallback_encoder = 'libx264' if 'h264' in encoder else 'libx265'
         ffmpeg_args_fallback = [
             "-r", str(fps),
-            "-i", os.path.join(temp_directory_path, "%04d.png"),
+            "-i", _frame_files(target_path),
             "-c:v", fallback_encoder,
             "-preset", "medium",
             "-crf", str(modules.globals.video_quality),
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
-            "-vf", "colorspace=bt709:iall=bt601-6-625:fast=1",
+            "-vf", f"{EVEN_SIZE_FILTER},colorspace=bt709:iall=bt601-6-625:fast=1",
             "-y",
             temp_output_path,
         ]
@@ -195,7 +254,9 @@ def create_video(target_path: str, fps: float = 30.0) -> bool:
     return success and os.path.isfile(temp_output_path)
 
 
-def restore_audio(target_path: str, output_path: str) -> None:
+def restore_audio(target_path: str, output_path: str) -> bool:
+    """Write the finished video with the source's sound (if it has any).
+    Returns False if only the picture could be saved."""
     temp_output_path = get_temp_output_path(target_path)
     done = run_ffmpeg(
         [
@@ -208,18 +269,21 @@ def restore_audio(target_path: str, output_path: str) -> None:
             "-map",
             "0:v:0",
             "-map",
-            "1:a:0",
+            "1:a:0?",  # "?": a video without sound is fine
             "-y",
             output_path,
         ]
     )
     if not done:
         move_temp(target_path, output_path)
+    return done
 
 
 def get_temp_frame_paths(target_path: str) -> List[str]:
     temp_directory_path = get_temp_directory_path(target_path)
-    return glob.glob((os.path.join(glob.escape(temp_directory_path), "*.png")))
+    paths = glob.glob((os.path.join(glob.escape(temp_directory_path), "*.png")))
+    # Video order: past 9999 frames the names get longer.
+    return sorted(paths, key=lambda path: (len(path), path))
 
 
 def get_temp_directory_path(target_path: str) -> str:
@@ -238,6 +302,10 @@ def normalize_output_path(source_path: str, target_path: str, output_path: str) 
         source_name, _ = os.path.splitext(os.path.basename(source_path))
         target_name, target_extension = os.path.splitext(os.path.basename(target_path))
         if os.path.isdir(output_path):
+            if is_video(target_path) and (
+                target_extension.lower() not in modules.globals.VIDEO_OUTPUT_EXTENSIONS
+            ):
+                target_extension = ".mp4"
             return os.path.join(
                 output_path, source_name + "-" + target_name + target_extension
             )
@@ -284,6 +352,9 @@ def is_image(image_path: str) -> bool:
 
 def is_video(video_path: str) -> bool:
     if video_path and os.path.isfile(video_path):
+        # Extension first: whether Windows knows .mkv depends on what is installed.
+        if os.path.splitext(video_path)[1].lower() in modules.globals.VIDEO_EXTENSIONS:
+            return True
         mimetype, _ = mimetypes.guess_type(video_path)
         return bool(mimetype and mimetype.startswith("video/"))
     return False
@@ -310,13 +381,21 @@ def conditional_download(download_directory_path: str, urls: List[str]) -> None:
                 unit_scale=True,
                 unit_divisor=1024,
             ) as progress:
-                with open(download_file_path, "wb") as f:
+                # Under a temporary name until complete: a cut-off download
+                # must not look like a finished model next time.
+                partial_path = download_file_path + ".part"
+                with open(partial_path, "wb") as f:
                     while True:
                         buffer = response.read(8192)
                         if not buffer:
                             break
                         f.write(buffer)
                         progress.update(len(buffer))
+                downloaded = os.path.getsize(partial_path)
+                if total and downloaded != total:
+                    os.remove(partial_path)
+                    raise OSError(f"download stopped at {downloaded} of {total} bytes")
+                os.replace(partial_path, download_file_path)
 
 
 def resolve_relative_path(path: str) -> str:
@@ -324,16 +403,21 @@ def resolve_relative_path(path: str) -> str:
 
 
 def get_video_dimensions(target_path: str) -> tuple:
-    """Get video width and height using ffprobe."""
+    """Width and height of the frames ffmpeg decodes. Phones store upright
+    videos sideways plus a rotation, which ffmpeg applies while decoding, so
+    their sides are swapped here too."""
     command = [
         "ffprobe", "-v", "error",
         "-select_streams", "v:0",
-        "-show_entries", "stream=width,height",
-        "-of", "csv=p=0:s=x",
+        "-show_entries", "stream=width,height:stream_side_data=rotation",
+        "-of", "json",
         target_path,
     ]
-    output = subprocess.check_output(command).decode().strip()
-    width, height = map(int, output.split("x"))
+    stream = json.loads(subprocess.check_output(command))["streams"][0]
+    width, height = int(stream["width"]), int(stream["height"])
+    for side_data in stream.get("side_data_list", []):
+        if round(float(side_data.get("rotation", 0))) % 180 == 90:
+            return height, width
     return width, height
 
 

@@ -12,14 +12,20 @@ WORKFLOW_DIR = os.path.join(ROOT_DIR, "workflow")
 # encode GIF on 4.10 or 4.11, so offering it would silently fail. WEBP works
 # via the libwebp bundled with opencv-python.
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
-VIDEO_EXTENSIONS = (".mp4", ".mkv")
+VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v")
+# What a finished video can be saved as (H.264 doesn't fit in .webm).
+VIDEO_OUTPUT_EXTENSIONS = (".mp4", ".mkv", ".mov")
 
 # Face Mapping Data
 source_target_map: List[Dict[str, Any]] = [] # Stores detailed map for image/video processing
 simple_map: Dict[str, Any] = {}             # Stores simplified map (embeddings/faces) for live/simple mode
+mapped_fps: float | None = None             # Frame rate a mapped video's faces were found at
 
 # Paths
 source_path: str | None = None
+# Add one when the file at source_path changes but its name doesn't (random
+# face): the live worker then reads it again.
+source_revision: int = 0
 target_path: str | None = None
 output_path: str | None = None
 
@@ -31,7 +37,7 @@ keep_frames: bool = False
 many_faces: bool = False         # Process all detected faces with default source
 map_faces: bool = False          # Use source_target_map or simple_map for specific swaps
 poisson_blend: bool = False      # Enable Poisson Blending for smoother face swaps
-color_correction: bool = False   # Enable color correction (implementation specific)
+color_correction: bool = False   # "Fix blueish camera": the camera delivers red and blue swapped
 nsfw_filter: bool = False
 
 # Video Output Options
@@ -76,6 +82,13 @@ log_level: str = "error"             # Logging level (e.g., 'debug', 'info', 'wa
 
 # Face Processor UI Toggles (Example)
 fp_ui: Dict[str, bool] = {"face_enhancer": False, "face_enhancer_gpen256": False, "face_enhancer_gpen512": False}
+
+# Forehead mask: how much of the forehead is swapped. 1 = all of it (off),
+# 0 = your own forehead down to the brows.
+forehead_height: float = 1.0
+# "Smooth motion": live mode doesn't wait for the swap model but pastes its
+# last result at the face's current position (face_swapper.AsyncLiveSwapper).
+live_async_swap: bool = False
 
 # Face Swapper Specific Options
 face_swapper_enabled: bool = True # General toggle for the swapper processor

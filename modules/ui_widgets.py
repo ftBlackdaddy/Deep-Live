@@ -68,6 +68,7 @@ _GLYPHS: Dict[str, Tuple[int, str]] = {
     "more": (0xE712, "…"),
     "keyboard": (0xE765, "⌨"),
     "shuffle": (0xE8B1, "↻"),
+    "refresh": (0xE72C, "⟳"),
     "delete": (0xE74D, "✕"),
     "rename": (0xE8AC, "✎"),
     "folder": (0xE838, "▤"),

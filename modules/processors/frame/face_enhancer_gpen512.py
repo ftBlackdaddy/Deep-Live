@@ -8,7 +8,6 @@ import modules.globals
 import modules.processors.frame.core
 from modules import imread_unicode, imwrite_unicode
 from modules.core import update_status
-from modules.face_analyser import get_one_face
 from modules.typing import Frame, Face
 from modules.utilities import (
     is_image,
@@ -18,6 +17,7 @@ from modules.processors.frame._onnx_enhancer import (
     create_onnx_session,
     warmup_session,
     enhance_face_onnx,
+    faces_to_enhance,
 )
 
 NAME = "DLC.FACE-ENHANCER-GPEN512"
@@ -68,7 +68,16 @@ def pre_start() -> bool:
     if not is_image(modules.globals.target_path) and not is_video(modules.globals.target_path):
         update_status("Select an image or video for target path.", NAME)
         return False
+    try:
+        get_enhancer()  # say so now, not once per frame
+    except Exception as error:
+        update_status(f"The enhancer can't be used: {error}", NAME)
+        return False
     return True
+
+
+def is_loaded() -> bool:
+    return ENHANCER is not None
 
 
 def get_enhancer() -> Any:
@@ -101,20 +110,15 @@ def enhance_face(temp_frame: Frame, face: Face) -> Frame:
 
 
 def process_frame(source_face: Face | None, temp_frame: Frame, detected_faces=None) -> Frame:
-    if detected_faces:
-        target_face = detected_faces[0]
-    else:
-        target_face = get_one_face(temp_frame)
-    if target_face is None:
-        return temp_frame
-    return enhance_face(temp_frame, target_face)
+    """Enhance the swapped face(s). ``detected_faces``: the faces already
+    found in this frame ([] = none); None looks for them here."""
+    for face in faces_to_enhance(temp_frame, detected_faces):
+        temp_frame = enhance_face(temp_frame, face)
+    return temp_frame
 
 
 def process_frame_v2(temp_frame: Frame) -> Frame:
-    target_face = get_one_face(temp_frame)
-    if target_face:
-        temp_frame = enhance_face(temp_frame, target_face)
-    return temp_frame
+    return process_frame(None, temp_frame)
 
 
 def process_frames(
@@ -132,14 +136,16 @@ def process_frames(
             progress.update(1)
 
 
-def process_image(source_path: str | None, target_path: str, output_path: str) -> None:
+def process_image(source_path: str | None, target_path: str, output_path: str) -> bool:
+    """True if the output was written; otherwise the status line says why not."""
     target_frame = imread_unicode(target_path)
     if target_frame is None:
-        print(f"{NAME}: Error: Failed to read target image {target_path}")
-        return
-    result_frame = process_frame(None, target_frame)
-    imwrite_unicode(output_path, result_frame)
-    print(f"{NAME}: Enhanced image saved to {output_path}")
+        update_status(f"Could not read the image: {target_path}", NAME)
+        return False
+    if not imwrite_unicode(output_path, process_frame(None, target_frame)):
+        update_status(f"Could not write the image: {output_path}", NAME)
+        return False
+    return True
 
 
 def process_video(source_path: str | None, temp_frame_paths: List[str]) -> None:

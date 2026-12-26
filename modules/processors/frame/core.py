@@ -1,7 +1,9 @@
+import inspect
 import os
 import subprocess
 import sys
 import importlib
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
 from typing import Any, List, Callable
@@ -11,7 +13,16 @@ from tqdm import tqdm
 
 import modules
 import modules.globals
-from modules.face_analyser import get_one_face
+from modules import file_job, imread_unicode
+from modules.face_analyser import find_faces, get_one_face
+from modules.utilities import (
+    EVEN_SIZE_FILTER,
+    estimate_frame_count,
+    get_temp_output_path,
+    get_video_dimensions,
+    log_tail,
+    resample_filter,
+)
 
 FRAME_PROCESSORS_MODULES: List[ModuleType] = []
 FRAME_PROCESSORS_INTERFACE = [
@@ -92,6 +103,8 @@ def multi_process_frame(source_path: str, temp_frame_paths: List[str], process_f
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Process in batches to manage memory better
         for i in range(0, len(temp_frame_paths), batch_size):
+            file_job.check()
+            file_job.report(i, len(temp_frame_paths))
             batch = temp_frame_paths[i:i + batch_size]
             futures = []
             
@@ -126,14 +139,6 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
     Returns True on success, False on failure (caller should fall back to the
     disk-based pipeline).
     """
-    from modules import imread_unicode
-    from modules.face_analyser import get_one_face
-    from modules.utilities import (
-        get_video_dimensions,
-        estimate_frame_count,
-        get_temp_output_path,
-    )
-
     temp_output_path = get_temp_output_path(target_path)
 
     # --- Pre-load source face (needed by face_swapper in simple mode) ---
@@ -148,7 +153,8 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
                   "Face swapping will be skipped.")
 
     # --- Collect frame processors & reset per-video state ---
-    frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
+    # A copy: the live list changes if an enhancer is switched mid-video.
+    frame_processors = list(get_frame_processors_modules(modules.globals.frame_processors))
     for fp in frame_processors:
         if hasattr(fp, 'PREVIOUS_FRAME_RESULT'):
             fp.PREVIOUS_FRAME_RESULT = None
@@ -255,6 +261,30 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
     return False
 
 
+def _frame_caller(fp: Any) -> Callable[[Any, Any, list], Any]:
+    """How to run a processor on a frame whose faces are already found."""
+    if 'detected_faces' in inspect.signature(fp.process_frame).parameters:
+        return lambda source, frame, faces: fp.process_frame(source, frame, detected_faces=faces)
+    return lambda source, frame, faces: fp.process_frame(source, frame)
+
+
+def _stop_ffmpeg(proc: Any) -> None:
+    """End an ffmpeg process if it's still running, and close its pipes."""
+    if proc is None:
+        return
+    try:
+        proc.kill()
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    for pipe in (proc.stdin, proc.stdout):
+        try:
+            if pipe is not None:
+                pipe.close()
+        except OSError:
+            pass  # what was still buffered has nowhere to go
+
+
 def _run_pipe_pipeline(
     target_path: str,
     temp_output_path: str,
@@ -268,13 +298,15 @@ def _run_pipe_pipeline(
     encoder: str,
     encoder_options: List[str],
 ) -> bool:
-    """Run the FFmpeg-pipe read → process → encode pipeline once."""
-
+    """Run the FFmpeg-pipe read → process → encode pipeline once. Raises
+    file_job.Cancelled if the user cancels."""
     # --- Reader: decode source video to raw BGR24 on stdout ---
     reader_cmd = [
-        'ffmpeg', '-hide_banner',
+        'ffmpeg', '-hide_banner', '-nostdin',
         '-hwaccel', 'auto',
         '-i', target_path,
+        '-map', '0:v:0',
+        '-vf', resample_filter(fps),
         '-f', 'rawvideo',
         '-pix_fmt', 'bgr24',
         '-v', 'error',
@@ -295,28 +327,31 @@ def _run_pipe_pipeline(
     writer_cmd.extend([
         '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart',
-        '-vf', 'colorspace=bt709:iall=bt601-6-625:fast=1',
+        '-vf', f'{EVEN_SIZE_FILTER},colorspace=bt709:iall=bt601-6-625:fast=1',
         '-v', 'error',
         '-y', temp_output_path,
     ])
 
+    # ffmpeg's messages go to files, not pipes: a damaged video makes it write
+    # more than a pipe holds, and it then waited forever for someone to read it.
+    reader_log = tempfile.TemporaryFile()
+    writer_log = tempfile.TemporaryFile()
     reader = None
     writer = None
     try:
         reader = subprocess.Popen(
-            reader_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            reader_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=reader_log,
         )
         writer = subprocess.Popen(
-            writer_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+            writer_cmd, stdin=subprocess.PIPE, stderr=writer_log,
         )
     except Exception as e:
         print(f"[DLC.CORE] Failed to start FFmpeg pipes: {e}")
-        for proc in (reader, writer):
-            if proc:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        _stop_ffmpeg(reader)
+        _stop_ffmpeg(writer)
+        reader_log.close()
+        writer_log.close()
         return False
 
     processed_count = 0
@@ -332,52 +367,32 @@ def _run_pipe_pipeline(
                 'mode': 'in-memory',
             })
 
-            # Pipelined detection: while processing frame N (swap on
-            # ANE), start detecting the face in the next frame
-            # (detection on GPU).  They use different hardware units
-            # so the work overlaps.
-            detect_executor = ThreadPoolExecutor(max_workers=1)
-            pending_detect = None
-            use_pipeline = not modules.globals.many_faces
+            # Read one frame ahead: the faces of the next frame are found
+            # while this one is swapped, so the two overlap and every frame
+            # is still swapped with its own faces.
+            callers = [_frame_caller(fp) for fp in frame_processors]
+            with ThreadPoolExecutor(max_workers=1) as detector:
 
-            while True:
-                raw = reader.stdout.read(frame_size)
-                if len(raw) != frame_size:
-                    break
+                def read_ahead():
+                    raw = reader.stdout.read(frame_size)
+                    if len(raw) != frame_size:
+                        return None
+                    frame = np.frombuffer(bytearray(raw), dtype=np.uint8).reshape(
+                        (height, width, 3))
+                    return frame, detector.submit(find_faces, frame)
 
-                frame = np.frombuffer(raw, dtype=np.uint8).reshape(
-                    (height, width, 3)
-                ).copy()
-
-                # Get the detection result for THIS frame
-                if use_pipeline:
-                    if pending_detect is not None:
-                        target_face = pending_detect.result()
-                    else:
-                        target_face = get_one_face(frame)
-                    # Start detecting on THIS frame eagerly — the result
-                    # will be used for the next iteration.  At video
-                    # frame rates the face barely moves between frames.
-                    # Hand the detector its own copy: the frame processors
-                    # below mutate `frame` in place (paste-back), which
-                    # would otherwise race with detection.
-                    pending_detect = detect_executor.submit(
-                        get_one_face, frame.copy())
-                else:
-                    target_face = None
-
-                # Run frame through every active processor
-                for fp in frame_processors:
-                    try:
-                        frame = fp.process_frame(source_face, frame, target_face=target_face)
-                    except TypeError:
-                        frame = fp.process_frame(source_face, frame)
-
-                writer.stdin.write(frame.tobytes())
-                processed_count += 1
-                progress.update(1)
-
-            detect_executor.shutdown(wait=True)
+                current = read_ahead()
+                while current is not None:
+                    file_job.check()
+                    following = read_ahead()
+                    frame, faces = current[0], current[1].result()
+                    for call in callers:
+                        frame = call(source_face, frame, faces)
+                    writer.stdin.write(frame.tobytes())
+                    processed_count += 1
+                    progress.update(1)
+                    file_job.report(processed_count, total_frames)
+                    current = following
 
         # Graceful shutdown
         writer.stdin.close()
@@ -385,23 +400,30 @@ def _run_pipe_pipeline(
         reader.wait()
 
         if writer.returncode != 0:
-            stderr_out = writer.stderr.read().decode(errors='ignore').strip()
-            if stderr_out:
-                print(f"[DLC.CORE] FFmpeg encoder error: {stderr_out}")
+            print(f"[DLC.CORE] FFmpeg encoder error: {log_tail(writer_log)}")
             return False
+        problems = log_tail(reader_log)
+        if problems:
+            print(f"[DLC.CORE] FFmpeg had problems reading the video: {problems}")
 
         return processed_count > 0 and os.path.isfile(temp_output_path)
 
-    except BrokenPipeError:
-        print("[DLC.CORE] FFmpeg pipe broken (encoder may not be available).")
-        return False
+    except file_job.Cancelled:
+        raise
     except Exception as e:
-        print(f"[DLC.CORE] In-memory processing error: {e}")
+        reason = ''
+        if isinstance(e, OSError):
+            # The encoder probably quit: a write to it then fails (OSError 22
+            # on Windows). Give it a moment to say why.
+            try:
+                writer.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            reason = log_tail(writer_log)
+        print(f"[DLC.CORE] In-memory processing error: {e} {reason}".rstrip())
         return False
     finally:
-        for proc in (reader, writer):
-            if proc:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        _stop_ffmpeg(reader)
+        _stop_ffmpeg(writer)
+        reader_log.close()
+        writer_log.close()

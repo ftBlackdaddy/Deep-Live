@@ -1,16 +1,18 @@
+import contextlib
 import os
 import shutil
 from typing import Any
+import cv2
 import insightface
 import threading
 import numpy as np
 
 import modules.globals
-from modules import imread_unicode, imwrite_unicode
+from modules import file_job, imread_unicode, imwrite_unicode
 from tqdm import tqdm
 from modules.typing import Frame
 from modules.cluster_analysis import find_cluster_centroids, find_closest_centroid
-from modules.utilities import get_temp_directory_path, create_temp, extract_frames, clean_temp, get_temp_frame_paths
+from modules.utilities import get_temp_directory_path, create_temp, extract_frames, clean_temp, get_temp_frame_paths, output_fps
 from pathlib import Path
 
 FACE_ANALYSER = None
@@ -165,13 +167,20 @@ def _lock_plain_sessions(fa: Any, providers) -> None:
         model.session = cuda_graph.LockedSession(session)
 
 
+def masking_needs_landmarks() -> bool:
+    """The mouth mask and the forehead mask are placed by the face's 106
+    landmarks, which plain detection doesn't find."""
+    return bool(getattr(modules.globals, "mouth_mask", False)
+                or getattr(modules.globals, "forehead_height", 1.0) < 1.0)
+
+
 def _needs_landmark() -> bool:
     """Check whether any active feature requires 106-point landmarks.
 
-    Landmarks are needed by face enhancers and mouth masking, but not
-    by the face swapper alone.
+    Landmarks are needed by face enhancers and by the mouth and forehead
+    masks, but not by the face swapper alone.
     """
-    if getattr(modules.globals, "mouth_mask", False):
+    if masking_needs_landmarks():
         return True
     processors = getattr(modules.globals, "frame_processors", [])
     return any(p in processors for p in
@@ -264,6 +273,61 @@ def detect_many_faces_fast(frame: Frame) -> Any:
             for i in range(bboxes.shape[0])]
 
 
+def find_faces(frame: Frame) -> list:
+    """Every face in the frame, left to right, with what swapping needs: box,
+    key points and, while a mask uses them, landmarks. It skips the
+    recognition model, which only face mapping needs."""
+    with modules.globals.dml_lock if _is_dml() else contextlib.nullcontext():
+        faces = detect_many_faces_fast(frame) or []
+        if faces and masking_needs_landmarks():
+            ensure_landmarks(frame, faces)
+    return sorted(faces, key=lambda face: face.bbox[0])
+
+
+def small_gray(frame: Frame) -> Frame:
+    """A small gray copy of a frame, for follow_face."""
+    scale = min(1.0, 480 / max(frame.shape[:2]))
+    small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+
+def follow_face(face: Any, before: Frame, now: Frame, scale: float) -> Any:
+    """The face, moved the way the picture moved there between two frames, or
+    None if that isn't clear (a hand passing by, a blur, another scene).
+
+    ``before`` and ``now`` are small_gray() copies, ``scale`` is their size
+    compared to the frames. In a 1080p recording with fast head turns this was
+    typically 2 pixels off a new detection, where the old position was 20 off.
+    It takes 0.3 ms, a detection 5 ms or, without a graphics card, 100."""
+    if before.shape != now.shape:
+        return None
+    box = np.asarray(face.bbox, dtype=np.float32).reshape(2, 2)
+    across, down = np.meshgrid(np.linspace(0.15, 0.85, 8), np.linspace(0.15, 0.9, 8))
+    spread = np.dstack([across, down]).reshape(-1, 1, 2)
+    points = np.float32((box[0] + spread * (box[1] - box[0])) * scale)
+    moved, found, _error = cv2.calcOpticalFlowPyrLK(before, now, points, None, winSize=(15, 15), maxLevel=3)
+    found = found.ravel() == 1
+    enough = len(points) // 2
+    if found.sum() < enough:
+        return None
+    motion, agree = cv2.estimateAffinePartial2D(
+        points[found], moved[found], method=cv2.RANSAC, ransacReprojThreshold=1.5)
+    if motion is None or agree.sum() < enough:
+        return None
+
+    def move(places) -> np.ndarray:
+        return cv2.transform(np.float32(places)[None] * scale, motion)[0] / scale
+
+    center = move(box.mean(axis=0, keepdims=True))[0]
+    half = (box[1] - box[0]) / 2 * float(np.hypot(motion[0, 0], motion[1, 0]))
+    fields = {"bbox": np.concatenate([center - half, center + half]), "kps": move(face.kps)}
+    if getattr(face, "landmark_2d_106", None) is not None:
+        fields["landmark_2d_106"] = move(face.landmark_2d_106)
+    if getattr(face, "det_score", None) is not None:
+        fields["det_score"] = face.det_score
+    return type(face)(**fields)
+
+
 def ensure_landmarks(frame: Frame, faces: Any) -> None:
     """Run the 2d106 landmark model in-place on faces that lack it.
 
@@ -329,30 +393,50 @@ def add_blank_map() -> Any:
     except ValueError:
         return None
     
+def crop_face(frame: Frame, face: Any) -> Any:
+    """The picture inside a face's box, or None if there is none. The box can
+    reach past the edge of the frame, and a negative index would then cut out
+    the wrong part."""
+    if frame is None or face is None:
+        return None
+    height, width = frame.shape[:2]
+    x_min, y_min, x_max, y_max = (int(value) for value in face['bbox'])
+    x_min, y_min = max(0, x_min), max(0, y_min)
+    x_max, y_max = min(width, x_max), min(height, y_max)
+    if x_max <= x_min or y_max <= y_min:
+        return None
+    return frame[y_min:y_max, x_min:x_max]
+
+
 def get_unique_faces_from_target_image() -> Any:
     try:
         modules.globals.source_target_map = []
         target_frame = imread_unicode(modules.globals.target_path)
-        many_faces = get_many_faces(target_frame)
-        if many_faces is None:
+        if target_frame is None:
             return None
-        i = 0
-
-        for face in many_faces:
-            x_min, y_min, x_max, y_max = face['bbox']
+        for face in get_many_faces(target_frame) or []:
+            picture = crop_face(target_frame, face)
+            if picture is None:
+                continue
             modules.globals.source_target_map.append({
-                'id' : i, 
-                'target' : {
-                            'cv2' : target_frame[int(y_min):int(y_max), int(x_min):int(x_max)],
-                            'face' : face
-                            }
+                'id' : len(modules.globals.source_target_map),
+                'target' : {'cv2' : picture, 'face' : face}
                 })
-            i = i + 1
     except ValueError:
         return None
     
     
 def get_unique_faces_from_target_video() -> Any:
+    """Find the people in the target video for the mapper. Slow: it looks at
+    every frame. Raises file_job.Cancelled if the user cancels."""
+    try:
+        return _map_target_video()
+    finally:
+        # Every frame as a PNG takes a lot of space, and start() makes them again.
+        clean_temp(modules.globals.target_path)
+
+
+def _map_target_video() -> Any:
     try:
         modules.globals.source_target_map = []
         frame_face_embeddings = []
@@ -362,14 +446,19 @@ def get_unique_faces_from_target_video() -> Any:
         clean_temp(modules.globals.target_path)
         create_temp(modules.globals.target_path)
         print('Extracting frames...')
-        extract_frames(modules.globals.target_path)
+        # start() extracts at this rate again, so that a frame's file name
+        # means the same picture there.
+        modules.globals.mapped_fps = output_fps(modules.globals.target_path)
+        if extract_frames(modules.globals.target_path, modules.globals.mapped_fps) is False:
+            raise RuntimeError("could not extract the video's frames. Is the disk full? (see the log)")
 
         temp_frame_paths = get_temp_frame_paths(modules.globals.target_path)
 
-        i = 0
-        for temp_frame_path in tqdm(temp_frame_paths, desc="Extracting face embeddings from frames"):
+        for i, temp_frame_path in enumerate(tqdm(temp_frame_paths, desc="Extracting face embeddings from frames")):
+            file_job.check()
+            file_job.report(i, len(temp_frame_paths))
             temp_frame = imread_unicode(temp_frame_path)
-            many_faces = get_many_faces(temp_frame)
+            many_faces = get_many_faces(temp_frame) if temp_frame is not None else None
             if many_faces is None:
                 continue
 
@@ -377,7 +466,6 @@ def get_unique_faces_from_target_video() -> Any:
                 face_embeddings.append(face.normed_embedding)
             
             frame_face_embeddings.append({'frame': i, 'faces': many_faces, 'location': temp_frame_path})
-            i += 1
 
         centroids = find_cluster_centroids(face_embeddings)
 
@@ -422,13 +510,9 @@ def default_target_face():
                     best_face = face
                     best_frame = frame
 
-        x_min, y_min, x_max, y_max = best_face['bbox']
-
-        target_frame = imread_unicode(best_frame['location'])
-        map['target'] = {
-                        'cv2' : target_frame[int(y_min):int(y_max), int(x_min):int(x_max)],
-                        'face' : best_face
-                        }
+        picture = crop_face(imread_unicode(best_frame['location']), best_face)
+        if picture is not None:
+            map['target'] = {'cv2' : picture, 'face' : best_face}
 
 
 def dump_faces(centroids: Any, frame_face_embeddings: list):
@@ -445,8 +529,7 @@ def dump_faces(centroids: Any, frame_face_embeddings: list):
             j = 0
             for face in frame['faces']:
                 if face['target_centroid'] == i:
-                    x_min, y_min, x_max, y_max = face['bbox']
-
-                    if temp_frame[int(y_min):int(y_max), int(x_min):int(x_max)].size > 0:
-                        imwrite_unicode(temp_directory_path + f"/{i}/{frame['frame']}_{j}.png", temp_frame[int(y_min):int(y_max), int(x_min):int(x_max)])
+                    picture = crop_face(temp_frame, face)
+                    if picture is not None:
+                        imwrite_unicode(temp_directory_path + f"/{i}/{frame['frame']}_{j}.png", picture)
                 j += 1

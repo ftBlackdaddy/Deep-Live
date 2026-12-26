@@ -2,6 +2,7 @@ from typing import Any, List, Optional, Tuple
 import cv2
 import insightface
 import logging
+import queue
 import threading
 import numpy as np
 import platform
@@ -9,7 +10,13 @@ import modules.globals
 import modules.processors.frame.core
 from modules import cuda_graph, imread_unicode, imwrite_unicode
 from modules.core import update_status
-from modules.face_analyser import get_one_face, get_many_faces, default_source_face
+from modules.face_analyser import (
+    default_source_face,
+    ensure_landmarks,
+    get_many_faces,
+    get_one_face,
+    masking_needs_landmarks,
+)
 from modules.typing import Face, Frame
 from modules.utilities import (
     is_image,
@@ -69,7 +76,8 @@ def _create_elliptical_mask(size: Tuple[int, int]) -> np.ndarray:
 
 def _apply_poisson_blend(swapped_frame: Frame, original_frame: Frame,
                          target_face: Face, affine_matrix: np.ndarray = None,
-                         bgr_fake: np.ndarray = None) -> Frame:
+                         bgr_fake: np.ndarray = None,
+                         forehead: Optional[Tuple[int, int]] = None) -> Frame:
     """Poisson-blend the swapped face onto the original frame.
 
     Preferred path derives the blend mask from the swap's inverse affine so
@@ -103,6 +111,8 @@ def _apply_poisson_blend(swapped_frame: Frame, original_frame: Frame,
                     mroi = cv2.warpAffine(fm, roi_aff, (rw, rh),
                                           flags=cv2.INTER_LINEAR,
                                           borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+                    if forehead is not None:
+                        _fade_forehead(mroi, py1, forehead)
                     bin_roi = np.where(mroi > 0.5, np.uint8(255), np.uint8(0))
                     k = max(3, (min(rw, rh) // 20) | 1)
                     bin_roi = cv2.erode(bin_roi,
@@ -127,6 +137,8 @@ def _apply_poisson_blend(swapped_frame: Frame, original_frame: Frame,
         # ---- Fallback: bbox-ellipse (defensive, cached when still) ----
         if not hasattr(target_face, 'bbox') or target_face.bbox is None:
             return swapped_frame
+        if forehead is not None:
+            return swapped_frame  # this ellipse would bring the forehead back
         x1, y1, x2, y2 = target_face.bbox.astype(int)
         h, w = swapped_frame.shape[:2]
         x1, y1 = (max(0, x1), max(0, y1))
@@ -228,6 +240,17 @@ def pre_start() -> bool:
     if get_face_swapper() is None:
         # Error message already printed within get_face_swapper
         return False
+
+    # Without a source face nothing would be swapped: say so before a long
+    # video is processed for nothing. (Mapped faces bring their own sources.)
+    if not modules.globals.map_faces:
+        source_picture = imread_unicode(modules.globals.source_path or "")
+        if source_picture is None:
+            update_status(f"Could not read the face picture: {modules.globals.source_path}", NAME)
+            return False
+        if get_one_face(source_picture) is None:
+            update_status("No face found in the face picture. Pick another one.", NAME)
+            return False
 
     # Start loading the occlusion mask models in the background.
     face_occluder.prewarm()
@@ -407,10 +430,10 @@ def _similarity_matrix(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     return M
 
 
-def _run_swap(face_swapper: Any, frame: Frame, M: np.ndarray, source_face: Face) -> np.ndarray:
-    """INSwapper.get(paste_back=False) with a caller-supplied alignment."""
+def _swap_aligned_face(face_swapper: Any, aimg: np.ndarray, source_face: Face) -> Optional[np.ndarray]:
+    """INSwapper.get(paste_back=False) for a crop that is already aligned.
+    None if the model returned NaN, which would paste a black face."""
     size = face_swapper.input_size[0]
-    aimg = cv2.warpAffine(frame, M, (size, size), borderValue=0.0)
     blob = cv2.dnn.blobFromImage(
         aimg, 1.0 / face_swapper.input_std, (size, size),
         (face_swapper.input_mean,) * 3, swapRB=True,
@@ -420,32 +443,39 @@ def _run_swap(face_swapper: Any, frame: Frame, M: np.ndarray, source_face: Face)
     latent /= np.linalg.norm(latent)
     # float32 like the model input; the CUDA graph only replays exact types.
     latent = latent.astype(np.float32, copy=False)
-    pred = face_swapper.session.run(
-        face_swapper.output_names,
-        {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent},
-    )[0]
+    inputs = {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent}
+    if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
+        with modules.globals.dml_lock:
+            pred = face_swapper.session.run(face_swapper.output_names, inputs)[0]
+    else:
+        pred = face_swapper.session.run(face_swapper.output_names, inputs)[0]
     if not np.isfinite(pred).all():
-        # NaN would paste a black face. Report it instead (see bad_swaps).
-        _note_bad_swap()
         return None
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     return np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
 
 
-# How many swaps the model returned NaN for. The live worker compares it
-# before and after a frame, and shows the no-swap fallback (e.g. the frozen
-# last frame) for a frame where a swap failed, instead of the real face.
+# How many swaps failed, for whatever reason: each one left a real face in the
+# frame. The live worker compares it before and after a frame, and shows the
+# no-swap fallback (e.g. the frozen last frame) for a frame where a swap
+# failed, instead of the real face.
 bad_swaps = 0
-_bad_swap_logged = False
+_logged_failures: set = set()
+_INVALID_FACE = "The swap model returned an invalid face (NaN)"
 
 
-def _note_bad_swap() -> None:
-    global bad_swaps, _bad_swap_logged
+def _log_failure(reason: str) -> None:
+    """Once per reason: live mode would repeat it 30 times a second."""
+    if reason not in _logged_failures and len(_logged_failures) < 50:
+        _logged_failures.add(reason)
+        print(f"[{NAME}] {reason}. Frames where that happens are not swapped.", flush=True)
+
+
+def _note_failed_swap(reason: str) -> None:
+    global bad_swaps
     bad_swaps += 1
-    if not _bad_swap_logged:
-        _bad_swap_logged = True
-        print(f"[{NAME}] The swap model returned an invalid face (NaN); "
-              "frames where that happens are not swapped.", flush=True)
+    _log_failure(reason)
+
 
 def _init_cuda_graph_session(model_path: str, swapper) -> None:
     """Replay the swap model as a CUDA graph (inswapper's inputs are always
@@ -477,8 +507,58 @@ def _init_cuda_graph_session(model_path: str, swapper) -> None:
     print(f"[{NAME}] Swap model runs as a CUDA graph", flush=True)
 
 
+# --- Forehead mask (from Deep-Live-Cam 2.9) ---
+# Landmarks that mark the brows, best source first. The eyes (kps) stand in
+# when a face has no landmarks.
+_BROW_POINTS = (
+    ("landmark_2d_106", [*range(43, 52), *range(97, 106)]),
+    ("landmark_2d_68", list(range(17, 27))),
+    ("landmark_3d_68", list(range(17, 27))),
+    ("kps", [0, 1]),
+)
+
+
+def _forehead_gradient(face: Face, height: float) -> Optional[Tuple[int, int]]:
+    """Frame rows (start, end) between which the swap fades in from the top.
+
+    ``height`` is how much of the forehead stays swapped: 1 = all of it (off,
+    returns None), 0 = your own forehead down to the brows. Also None if the
+    brows can't be located."""
+    if height >= 1.0:
+        return None
+    bbox = getattr(face, "bbox", None)
+    if bbox is None or len(bbox) < 4 or not np.isfinite(bbox[1]):
+        return None
+    top = max(0, int(bbox[1]))
+    for field, indices in _BROW_POINTS:
+        points = getattr(face, field, None)
+        if not isinstance(points, np.ndarray) or points.ndim != 2 or points.shape[1] < 2:
+            continue
+        if len(points) <= indices[-1]:
+            continue
+        brow = np.min(points[indices, 1])
+        if not np.isfinite(brow) or brow <= top:
+            continue
+        end = int(top + (1.0 - max(0.0, height)) * (brow - top))
+        return max(0, end - (10 if height <= 0 else 20)), end
+    return None
+
+
+def _fade_forehead(alpha: np.ndarray, origin_y: int, gradient: Tuple[int, int]) -> None:
+    """Fade a warped alpha crop in place. ``origin_y`` is the frame row of
+    its first line."""
+    start, end = gradient
+    first = max(0, start - origin_y)
+    stop = min(len(alpha), end - origin_y)
+    alpha[:first] = 0
+    if first < stop:
+        rows = np.arange(first, stop, dtype=np.float32) + origin_y
+        alpha[first:stop] = alpha[first:stop] * ((rows - start) / (end - start))[:, None]
+
+
 def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, M: np.ndarray,
-                     alpha: Optional[np.ndarray] = None) -> Frame:
+                     alpha: Optional[np.ndarray] = None,
+                     forehead: Optional[Tuple[int, int]] = None) -> Frame:
     """Paste bgr_fake back onto target_img via the inverse affine of M.
 
     Restricts work to the face bbox in output coordinates and warps a
@@ -490,6 +570,8 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     face, in the same aligned space as M scaled to its size. It is multiplied
     into the template, so it only removes areas (hands, mouth interior) and
     never changes the swap's outer shape.
+
+    ``forehead``: rows between which the swap fades in (_forehead_gradient).
     """
     h, w = target_img.shape[:2]
     face_h, face_w = aimg.shape[:2]
@@ -533,6 +615,8 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
         IM_alpha[0, 2] -= x1p
         IM_alpha[1, 2] -= y1p
         alpha_crop = cv2.warpAffine(combined, IM_alpha, (crop_w, crop_h), borderValue=0)
+    if forehead is not None:
+        _fade_forehead(alpha_crop, y1p, forehead)
 
     target_crop = target_img[y1p:y2p, x1p:x2p]
 
@@ -555,19 +639,74 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     return target_img
 
 
-def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
-    """Optimized face swapping with better memory management and performance."""
+def _swap_ready(frame: Frame) -> Frame:
+    """The frame as warpAffine and the paste-back need it: 8-bit, contiguous."""
+    if frame.dtype != np.uint8:
+        frame = np.clip(frame, 0, 255).astype(np.uint8)
+    if not frame.flags['C_CONTIGUOUS']:
+        frame = np.ascontiguousarray(frame)
+    return frame
+
+
+def _can_swap(source_face: Face, target_face: Face) -> bool:
+    return (getattr(source_face, "normed_embedding", None) is not None
+            and getattr(target_face, "kps", None) is not None)
+
+
+def _finish_masks(mask_job) -> Optional[np.ndarray]:
+    """Wait for the occlusion masks: they read the frame until then."""
+    return mask_job.result() if mask_job is not None else None
+
+
+def swap_face(source_face: Face, target_face: Face, temp_frame: Frame,
+              run_model: Any = _swap_aligned_face) -> Frame:
+    """Swap one face, in place where possible. If that fails the frame comes
+    back as it was and ``bad_swaps`` goes up. ``run_model``: what makes the
+    swapped face from the aligned crop (AsyncLiveSwapper has its own)."""
     face_swapper = get_face_swapper()
     if face_swapper is None:
-        update_status("Face swapper model not loaded or failed to load. Skipping swap.", NAME)
+        _note_failed_swap("The swap model isn't loaded")
+        return temp_frame
+    if not _can_swap(source_face, target_face):
+        _note_failed_swap("There is no usable source or target face")
         return temp_frame
 
-    # Safety check for faces
-    if source_face is None or target_face is None:
+    temp_frame = _swap_ready(temp_frame)
+    mask_job = None
+    try:
+        size = face_swapper.input_size[0]
+        M = _similarity_matrix(target_face.kps, _swap_template(size))
+
+        # Occlusion masks run on worker threads while the swap model runs.
+        # They read temp_frame, so nothing may write to it until result().
+        mask_job = face_occluder.start(temp_frame, M, size)
+
+        # Our own alignment + optimized paste-back instead of INSwapper.get
+        aimg = cv2.warpAffine(temp_frame, M, (size, size), borderValue=0.0)
+        bgr_fake = run_model(face_swapper, aimg, source_face)
+    except Exception as e:
+        _finish_masks(mask_job)
+        _note_failed_swap(f"A face swap failed: {e}")
         return temp_frame
-    if not hasattr(source_face, 'normed_embedding') or source_face.normed_embedding is None:
+    alpha = _finish_masks(mask_job)
+    if bgr_fake is None:
+        _note_failed_swap(_INVALID_FACE)
+        return temp_frame
+    try:
+        return _paste_swapped_face(temp_frame, bgr_fake, M, target_face, alpha)
+    except Exception as e:
+        _note_failed_swap(f"A swapped face could not be pasted: {e}")
         return temp_frame
 
+
+def _paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray,
+                        target_face: Face, alpha: Optional[np.ndarray]) -> Frame:
+    """Paste the swap model's aligned output onto ``temp_frame`` (8-bit,
+    contiguous; changed in place).
+
+    ``M`` is the alignment of ``target_face`` in ``temp_frame`` and ``alpha``
+    its occlusion mask. The mouth and forehead masks, the Poisson blend and
+    the opacity are applied here."""
     # _fast_paste_back writes in-place on the GPU path.  Only copy when
     # mouth_mask or opacity < 1 need an unmodified original.
     opacity = getattr(modules.globals, "opacity", 1.0)
@@ -584,47 +723,10 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     else:
         original_frame = temp_frame
 
-    if temp_frame.dtype != np.uint8:
-        temp_frame = np.clip(temp_frame, 0, 255).astype(np.uint8)
-
-    if getattr(target_face, "kps", None) is None:
-        return original_frame
-
-    mask_job = None
-    try:
-        if not temp_frame.flags['C_CONTIGUOUS']:
-            temp_frame = np.ascontiguousarray(temp_frame)
-
-        _face_size = face_swapper.input_size[0]
-        M = _similarity_matrix(target_face.kps, _swap_template(_face_size))
-
-        # Occlusion masks run on worker threads while the swap model runs.
-        # They read temp_frame, so nothing may write to it until result().
-        mask_job = face_occluder.start(temp_frame, M, _face_size)
-
-        # Our own alignment + optimized paste-back instead of INSwapper.get
-        if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
-            with modules.globals.dml_lock:
-                bgr_fake = _run_swap(face_swapper, temp_frame, M, source_face)
-        else:
-            bgr_fake = _run_swap(face_swapper, temp_frame, M, source_face)
-
-        alpha = mask_job.result() if mask_job is not None else None
-        mask_job = None
-        if bgr_fake is None:  # the model returned NaN (counted in bad_swaps)
-            return original_frame
-
-        # Pass a dummy aimg with correct shape — _fast_paste_back only uses aimg.shape
-        # to create the white mask. Avoids redundant norm_crop2 (~0.6ms).
-        _aimg_dummy = np.empty((_face_size, _face_size, 3), dtype=np.uint8)
-
-        swapped_frame = _fast_paste_back(temp_frame, bgr_fake, _aimg_dummy, M, alpha)
-
-    except Exception as e:
-        print(f"Error during face swap: {e}")
-        if mask_job is not None:
-            mask_job.result()  # let the workers finish reading the frame
-        return original_frame
+    # _fast_paste_back only uses the shape of the aligned crop, which is the
+    # model output's.
+    forehead = _forehead_gradient(target_face, modules.globals.forehead_height)
+    swapped_frame = _fast_paste_back(temp_frame, bgr_fake, bgr_fake, M, alpha, forehead)
 
     # --- Post-swap Processing (Masking, Opacity, etc.) ---
     # Now, work with the guaranteed uint8 'swapped_frame'
@@ -658,7 +760,7 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     # no EMA, no lag. See _apply_poisson_blend.
     if getattr(modules.globals, "poisson_blend", False):
         swapped_frame = _apply_poisson_blend(
-            swapped_frame, original_frame, target_face, M, bgr_fake
+            swapped_frame, original_frame, target_face, M, bgr_fake, forehead
         )
 
     # Apply opacity blend between the original frame and the swapped frame
@@ -668,6 +770,134 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     # Blend the original_frame with the (potentially mouth-masked) swapped_frame
     final_swapped_frame = gpu_add_weighted(original_frame.astype(np.uint8), 1 - opacity, swapped_frame.astype(np.uint8), opacity, 0)
     return final_swapped_frame.astype(np.uint8)
+
+
+# --- Smooth motion: the swap model off the live loop (from Deep-Live-Cam 2.9) ---
+
+
+def _put_latest(jobs: "queue.Queue", job: Any) -> None:
+    """Put ``job`` in the one-slot queue ``jobs``, replacing a waiting one."""
+    while True:
+        try:
+            jobs.put_nowait(job)
+            return
+        except queue.Full:
+            try:
+                jobs.get_nowait()
+            except queue.Empty:
+                pass
+
+
+class AsyncLiveSwapper:
+    """Runs the swap model beside the live loop instead of in it.
+
+    ``swap`` hands the current face crop to a background thread, which only
+    ever works on the newest crop, and pastes the model's most recent output
+    at the face's *current* position, with the current occlusion masks. So
+    the picture moves at detection speed while the expression runs one swap
+    behind. Useful when the swap model is what holds live mode up: a game
+    using the graphics card, or a slow PC. One face only.
+
+    With no result to paste yet (the first frame, another face or another
+    source) it waits for the model that once. Deep-Live-Cam 2.9 shows the
+    unswapped frame there, which would let the real face through."""
+
+    # Beyond these changes since the previous frame an earlier swap can't be
+    # placed on the target: it's someone else, or a hand over an eye misled the
+    # detection for a moment, which would twist the face. Wild head shaking at
+    # 30 FPS turns it by less than 4 degrees a frame.
+    MAX_TARGET_JUMP = 2.0  # eye-center movement, in eye distances
+    MAX_TARGET_SCALE = 1.5  # ratio of eye distances
+    MAX_TARGET_TURN = 8.0  # degrees
+
+    def __init__(self) -> None:
+        self._jobs: "queue.Queue" = queue.Queue(maxsize=1)
+        self._lock = threading.Lock()
+        # Bumped by clear(); a result from an older generation is dropped.
+        self._generation = 0
+        self._result: Optional[Tuple[Face, np.ndarray]] = None
+        # Eye center, eye distance and turn of the previous target.
+        self._last_target: Optional[Tuple[np.ndarray, float, float]] = None
+        self._thread = threading.Thread(target=self._run, name="DLC.ASYNC-SWAP", daemon=True)
+        self._thread.start()
+
+    def swap(self, source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
+        """swap_face(), with the model's latest result instead of a new one."""
+        kps = getattr(target_face, "kps", None)
+        if kps is not None and self._is_new_target(np.asarray(kps, dtype=np.float32)):
+            self.clear()
+        return swap_face(source_face, target_face, temp_frame, self._latest)
+
+    def _latest(self, face_swapper: Any, aimg: np.ndarray, source_face: Face) -> Optional[np.ndarray]:
+        with self._lock:
+            generation, result = self._generation, self._result
+        if result is not None and result[0] is source_face:
+            _put_latest(self._jobs, (generation, face_swapper, aimg, source_face))
+            return result[1]
+        self.clear()  # drops a job still running for another face
+        bgr_fake = _swap_aligned_face(face_swapper, aimg, source_face)
+        if bgr_fake is not None:
+            with self._lock:
+                self._result = (source_face, bgr_fake)
+        return bgr_fake
+
+    def clear(self) -> None:
+        """Forget the current result and any waiting crop, for example
+        because the face was lost."""
+        with self._lock:
+            self._generation += 1
+            self._result = None
+        while True:
+            try:
+                self._jobs.get_nowait()
+            except queue.Empty:
+                break
+
+    def close(self) -> None:
+        """Stop the model thread, waiting for a swap in progress."""
+        self.clear()
+        _put_latest(self._jobs, None)
+        self._thread.join()
+
+    def _is_new_target(self, kps: np.ndarray) -> bool:
+        center = kps[:2].mean(axis=0)
+        distance = float(np.linalg.norm(kps[0] - kps[1]))
+        turn = 0.0
+        if distance > 0:
+            aligned = _similarity_matrix(kps, _swap_template(128))
+            turn = float(np.degrees(np.arctan2(aligned[1, 0], aligned[0, 0])))
+        previous = self._last_target
+        self._last_target = (center, distance, turn)
+        if previous is None or previous[1] <= 0 or distance <= 0:
+            return previous is not None
+        scale = distance / previous[1]
+        return (
+            float(np.linalg.norm(center - previous[0])) > self.MAX_TARGET_JUMP * previous[1]
+            or not 1 / self.MAX_TARGET_SCALE <= scale <= self.MAX_TARGET_SCALE
+            or abs((turn - previous[2] + 180) % 360 - 180) > self.MAX_TARGET_TURN
+        )
+
+    def _run(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            generation, face_swapper, aimg, source_face = job
+            with self._lock:
+                if generation != self._generation:
+                    continue
+            try:
+                bgr_fake = _swap_aligned_face(face_swapper, aimg, source_face)
+                if bgr_fake is None:
+                    _log_failure(_INVALID_FACE)
+            except Exception as e:
+                _log_failure(f"A face swap failed: {e}")
+                bgr_fake = None
+            with self._lock:
+                if generation == self._generation:
+                    # After a failure there is no result, so the next frame
+                    # runs the model itself, and counts it if that fails too.
+                    self._result = None if bgr_fake is None else (source_face, bgr_fake)
 
 
 # --- START: Mac M1-M5 Optimized Face Detection ---
@@ -796,13 +1026,16 @@ def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.nda
 # --- END: Helper function for interpolation and sharpening ---
 
 
-def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None) -> Frame:
+def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None,
+                  detected_faces: Optional[List[Face]] = None) -> Frame:
     """Process a single frame, swapping source_face onto detected target(s).
 
     Args:
         target_face: Pre-detected target face. When provided, skips the
             internal face detection call (saves ~30-40ms per frame).
             Ignored when many_faces mode is active.
+        detected_faces: Every face already found in this frame ([] = none),
+            so nothing is searched here. None looks for them here.
     """
     if getattr(modules.globals, "opacity", 1.0) == 0:
         global PREVIOUS_FRAME_RESULT
@@ -813,7 +1046,7 @@ def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None
     swapped_face_bboxes = []
 
     if modules.globals.many_faces:
-        many_faces = get_many_faces(processed_frame)
+        many_faces = get_many_faces(processed_frame) if detected_faces is None else detected_faces
         if many_faces:
             current_swap_target = processed_frame.copy()
             for face in many_faces:
@@ -823,7 +1056,7 @@ def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None
             processed_frame = current_swap_target
     else:
         if target_face is None:
-            target_face = get_one_face(processed_frame)
+            target_face = get_one_face(processed_frame, detected_faces)
         if target_face:
             processed_frame = swap_face(source_face, target_face, processed_frame)
             if hasattr(target_face, "bbox") and target_face.bbox is not None:
@@ -833,8 +1066,9 @@ def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None
     return final_frame
 
 
-def process_frame_v2(temp_frame: Frame, temp_frame_path: str = "") -> Frame:
-    """Handles complex mapping scenarios (map_faces=True) and live streams."""
+def process_frame_v2(temp_frame: Frame, temp_frame_path: str = "", live: bool = False) -> Frame:
+    """Handles complex mapping scenarios (map_faces=True) and live streams.
+    ``live``: this is a camera frame, whatever file is picked as the target."""
     if getattr(modules.globals, "opacity", 1.0) == 0:
         # If opacity is 0, no swap happens, so no post-processing needed.
         # Also reset interpolation state if it was active.
@@ -853,7 +1087,7 @@ def process_frame_v2(temp_frame: Frame, temp_frame_path: str = "") -> Frame:
     simple_map = getattr(modules.globals, "simple_map", None)
 
     # Check if target is a file path (image or video) or live stream
-    is_file_target = modules.globals.target_path and (is_image(modules.globals.target_path) or is_video(modules.globals.target_path))
+    is_file_target = not live and modules.globals.target_path and (is_image(modules.globals.target_path) or is_video(modules.globals.target_path))
 
     if is_file_target:
         # Processing specific image or video file with pre-analyzed maps
@@ -945,6 +1179,10 @@ def process_frame_v2(temp_frame: Frame, temp_frame_path: str = "") -> Frame:
                 if source_face and target_face:
                     source_target_pairs.append((source_face, target_face))
 
+
+    # The faces may have been found before a mask that needs landmarks was on.
+    if source_target_pairs and masking_needs_landmarks():
+        ensure_landmarks(processed_frame, [target for _source, target in source_target_pairs])
 
     # Perform swaps based on the collected pairs
     current_swap_target = processed_frame.copy() # Apply swaps sequentially
@@ -1079,8 +1317,9 @@ def process_frames(
         #        update_status(f"Processed frame {i+1}/{total_frames}", NAME)
 
 
-def process_image(source_path: str, target_path: str, output_path: str) -> None:
-    """Processes a single target image."""
+def process_image(source_path: str, target_path: str, output_path: str) -> bool:
+    """Processes a single target image. True if the swapped picture was
+    written; otherwise the status line says why not."""
     # --- Reset interpolation state for single image processing ---
     global PREVIOUS_FRAME_RESULT
     PREVIOUS_FRAME_RESULT = None
@@ -1093,12 +1332,13 @@ def process_image(source_path: str, target_path: str, output_path: str) -> None:
         target_frame = imread_unicode(target_path)
         if target_frame is None:
             update_status(f"Error: Could not read target image: {target_path}", NAME)
-            return
+            return False
     except Exception as read_e:
         update_status(f"Error reading target image {target_path}: {read_e}", NAME)
-        return
+        return False
 
     result = None
+    failed_before = bad_swaps
     try:
         if use_v2:
             if getattr(modules.globals, "many_faces", False):
@@ -1112,32 +1352,39 @@ def process_image(source_path: str, target_path: str, output_path: str) -> None:
                 source_img = imread_unicode(source_path)
                 if source_img is None:
                     update_status(f"Error: Could not read source image: {source_path}", NAME)
-                    return
+                    return False
                 source_face = get_one_face(source_img)
                 if not source_face:
                     update_status(f"Error: No face found in source image: {source_path}", NAME)
-                    return
+                    return False
             except Exception as src_e:
                  update_status(f"Error reading or analyzing source image {source_path}: {src_e}", NAME)
-                 return
+                 return False
 
-            result = process_frame(source_face, target_frame)
+            target_faces = get_many_faces(target_frame) or []
+            if not target_faces:
+                update_status("No face found in the target picture.", NAME)
+                return False
+            result = process_frame(source_face, target_frame, detected_faces=target_faces)
+
+        if bad_swaps != failed_before:
+            update_status("The face swap failed (see the log).", NAME)
+            return False
 
         # Write the result if processing was successful
         if result is not None:
             write_success = imwrite_unicode(output_path, result)
             if write_success:
                 update_status(f"Output image saved to: {output_path}", NAME)
-            else:
-                update_status(f"Error: Failed to write output image to {output_path}", NAME)
+                return True
+            update_status(f"Error: Failed to write output image to {output_path}", NAME)
         else:
             # This case might occur if process_frame/v2 returns None unexpectedly
             update_status("Image processing failed (result was None).", NAME)
 
     except Exception as proc_e:
          update_status(f"Error during image processing: {proc_e}", NAME)
-         # import traceback
-         # traceback.print_exc()
+    return False
 
 
 def process_video(source_path: str, temp_frame_paths: List[str]) -> None:

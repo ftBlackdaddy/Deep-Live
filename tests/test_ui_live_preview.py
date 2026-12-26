@@ -417,10 +417,6 @@ class PriorityBoostSettingTest(unittest.TestCase):
 class RandomFaceDownloadTest(unittest.TestCase):
     """A failed fetch must not damage the image already in use."""
 
-    class _Label:
-        def setPixmap(self, _pixmap): pass
-        def setText(self, _text): pass
-
     class _Response:
         def __init__(self, content, content_type="image/jpeg"):
             self.content = content
@@ -443,17 +439,15 @@ class RandomFaceDownloadTest(unittest.TestCase):
         with open(target, "wb") as handle:
             handle.write(good)
         self.addCleanup(lambda: os.path.exists(target) and os.remove(target))
-        modules.globals.source_path = target
 
-        stub = type("Stub", (), {"source_label": self._Label()})()
         # Claims to be an image, but the bytes do not decode.
         bad = self._Response(b"<!DOCTYPE html><html>not an image</html>")
         with patch.object(ui.requests, "get", lambda *_a, **_kw: bad):
-            ui.MainWindow._on_random_face(stub)
+            with self.assertRaises(ValueError):
+                ui._fetch_random_face()
 
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), good, "the image in use was overwritten")
-        self.assertEqual(modules.globals.source_path, target)
         self.assertFalse(os.path.exists(staging), "staging file was left behind")
 
     def test_successful_download_replaces_the_image(self):
@@ -462,11 +456,9 @@ class RandomFaceDownloadTest(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(target) and os.remove(target))
         fresh = self._good_jpeg()
 
-        stub = type("Stub", (), {"source_label": self._Label()})()
         with patch.object(ui.requests, "get", lambda *_a, **_kw: self._Response(fresh)):
-            ui.MainWindow._on_random_face(stub)
+            self.assertEqual(ui._fetch_random_face(), target)
 
-        self.assertEqual(modules.globals.source_path, target)
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), fresh)
 

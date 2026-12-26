@@ -5,15 +5,18 @@ reads another, so the exact levels matter: limited range puts black at 16 and
 white at 235, full range at 0 and 255."""
 import os
 import sys
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
+from modules import virtual_camera  # noqa: E402
 from modules.virtual_camera import (  # noqa: E402
-    COLOR_MODE_VALUES, DEFAULT_COLOR_MODE, bgr_to_nv12, color_matrix,
+    COLOR_MODE_VALUES, DEFAULT_COLOR_MODE, GIVE_UP_AFTER, VirtualCameraOutput, bgr_to_nv12, color_matrix,
 )
 
 
@@ -68,6 +71,45 @@ class RoundTripTest(unittest.TestCase):
             inverse = np.linalg.inv(np.vstack([color_matrix(mode), [0, 0, 0, 1]]))[:3]
             back = cv2.transform(np.dstack([nv[:h], uv]).astype(np.float32), inverse)
             self.assertLess(float(np.abs(back - img).mean()), 1.5, mode)
+
+
+class FailureTest(unittest.TestCase):
+    def setUp(self):
+        self.camera = mock.Mock()
+        self.library = types.SimpleNamespace(
+            Camera=mock.Mock(return_value=self.camera), PixelFormat=types.SimpleNamespace(NV12="NV12"))
+        for patcher in (mock.patch.object(virtual_camera, "pyvirtualcam", self.library),
+                        mock.patch("builtins.print")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.told = []
+        self.output = VirtualCameraOutput(30, self.told.append)
+
+    def send(self, times):
+        for _ in range(times):
+            self.output.send(_solid((1, 2, 3)))
+
+    def test_a_few_failed_frames_do_not_end_it(self):
+        self.camera.send.side_effect = [MemoryError("no room")] * (GIVE_UP_AFTER - 1) + [None] \
+            + [MemoryError("no room")] * (GIVE_UP_AFTER - 1) + [None]
+        self.send(2 * GIVE_UP_AFTER)
+        self.assertEqual(self.camera.send.call_count, 2 * GIVE_UP_AFTER)
+        self.camera.close.assert_not_called()
+        self.assertEqual(self.told, [])
+
+    def test_a_camera_that_is_gone_is_reported_once(self):
+        self.camera.send.side_effect = RuntimeError("gone")
+        self.send(2 * GIVE_UP_AFTER)
+        self.assertEqual(self.camera.send.call_count, GIVE_UP_AFTER)
+        self.camera.close.assert_called_once()
+        self.assertEqual(self.told, ["OBS Virtual Camera stopped: gone"])
+
+    def test_without_obs_the_user_is_told_once(self):
+        self.library.Camera.side_effect = RuntimeError("'obs' backend: not installed")
+        self.send(3)
+        self.library.Camera.assert_called_once()
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("Is OBS Studio installed", self.told[0])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ github.com/ftBlackdaddy/Deep-Live with a Windows installer and in-app updates.
 - Skip: `venv/ models/ media/ logs/ backup_before_redesign/ installer/build/ dist/
   installer/wheels/ locales/ test-footage/` (translations, private videos) and
   `installer/constraints.txt` (generated).
-- `modules/ui.py` (2.9k lines) and `face_swapper.py` (1.7k) are big: use the
+- `modules/ui.py` (3.4k lines) and `face_swapper.py` (1.9k) are big: use the
   indexes below and Read with offset/limit. Line numbers drift; confirm with
   `grep -n "# ──" modules/ui.py` or `grep -n "^def " <file>`.
 
@@ -19,7 +19,8 @@ github.com/ftBlackdaddy/Deep-Live with a Windows installer and in-app updates.
 (ffmpeg on PATH) → `modules/core.py` `run()` (args, pre_check, processors) →
 `modules/ui.py` `init()` → `MainWindow`.
 Live: `WebcamPreviewWindow` → `_CaptureWorker` (camera) → `_ProcessingWorker`
-(calls each processor's `process_frame`) → `_VideoView` + `virtual_camera`.
+(`_live_picture` → `_swap_frame`) → `_VideoView` + `virtual_camera`. An error costs
+one frame, never the session, and never shows the real face.
 Going live boosts the process (`process_priority.enable()`: GPU/CPU priority,
 no power throttling) when Live > Performance > "Stay fast while gaming" is on;
 the switch and stopping live call `disable()`. Measured: the GPU priority class
@@ -28,6 +29,15 @@ leaves us ~25% of the GPU. What helps is less GPU work: CUDA graphs, and masks
 on alternate frames while `live_gpu_busy`. Hotkeys poll key state as a backup
 for games that block RegisterHotKey (`PressTracker`).
 
+## File jobs
+
+`MainWindow._run_job` → `_Task` (own thread) → `core.start()` → `processors/frame/core.py`:
+video goes frame by frame in memory (`process_video_in_memory`), or through extracted
+PNGs for Map faces and as the fallback. `modules/file_job.py` carries progress and
+Cancel: every loop and ffmpeg run calls `check()`, which raises `Cancelled`. A job and
+live mode never run at the same time, and what a job reads is locked meanwhile
+(`_file_settings`).
+
 ## File map
 
 | File | What it is |
@@ -35,6 +45,7 @@ for games that block RegisterHotKey (`PressTracker`).
 | `launcher.pyw` | Windowless start: loading card, log capture, crash dialog, single-instance mutex `Local\DeepLiveCamLauncher` |
 | `run.py` | Entry point; puts bundled ffmpeg on PATH, calls `core.run()` |
 | `modules/core.py` | CLI args, pre-checks, processor loading, image/video jobs, `destroy()` |
+| `modules/file_job.py` | The running file job: progress, cancel (no Qt) |
 | `modules/globals.py` | Every runtime setting (one variable each); UI and processors read these |
 | `modules/metadata.py` | Name and version. The release script sets the version |
 | `modules/ui.py` | Main window, live preview, mapper dialogs (index below) |
@@ -43,7 +54,7 @@ for games that block RegisterHotKey (`PressTracker`).
 | `modules/ui_update.py` | Update pill and dialog (Qt) |
 | `modules/updater.py` | Update check, verified download, starts installer (no Qt) |
 | `modules/face_hotkeys.py` | Face library (`face_library.json`) and global hotkeys |
-| `modules/face_analyser.py` | insightface detection: `get_one_face`, `get_many_faces`, face mapping |
+| `modules/face_analyser.py` | insightface detection: `get_one_face`, `get_many_faces`, face mapping; `follow_face` tracks a face between detections for "Smooth motion" |
 | `modules/model_downloader.py` | Model URLs/sizes (`MODEL_URLS`, `MODEL_SIZES`), `ensure_model`, buffalo_l pack |
 | `modules/no_swap_fallback.py` | What live output shows when no face is swapped |
 | `modules/virtual_camera.py` | OBS Virtual Camera output (BGR→NV12, color ranges) |
@@ -75,29 +86,38 @@ for games that block RegisterHotKey (`PressTracker`).
 
 ## modules/ui.py index (approximate lines)
 
-- 128 constants · 258 `save_switch_states`/`load_switch_states` (settings persistence) · 345 status bridge
-- 587 `MainWindow`: 642 `_build_header` (update pill, live pill) · 745 faces panel ·
-  840 `_build_settings_panel` → 936 `_build_live_page`, 1038 `_build_enhance_page`,
-  1137 `_build_file_page`, 1185 `_build_hotkeys_page` · 1276 active face · 1343 face
-  library actions · 1441 hotkeys · 1529 live state · 1553 docked live preview ·
-  1626 settings handlers (`_on_*`) · 1888 `closeEvent`
-- 1911 `PreviewWindow` (image/video scrub) · 1969 `_CaptureWorker` · 2006 `_ProcessingWorker`
-  · 2223 `_VideoView` · 2301 `WebcamPreviewWindow`
-- 2517 `MapperDialog` · 2610 `LiveMapperDialog` · 2783 `init()` · 2830 `_apply_theme`
+- 138 constants · 285 `_SAVED_SWITCHES`, `save_switch_states`/`load_switch_states` · 359 status bridge ·
+  440 `_Task` (work off the UI thread) · 478 `_TargetPicture`
+- 651 `MainWindow`: 713 `_build_header` (update pill, live pill) · 814 faces panel ·
+  911 `_build_settings_panel` → 1010 `_build_live_page`, 1140 `_build_enhance_page`,
+  1254 `_build_file_page`, 1320 `_build_hotkeys_page` · 1411 active face · 1480 face
+  library actions · 1578 hotkeys · 1666 live state · 1690 docked live preview ·
+  1763 settings handlers (`_on_*`) · 1982 file jobs · 2079 going live · 2136 `closeEvent`
+- 2208 `PreviewWindow` (image/video scrub) · 2322 `_CaptureWorker` · 2352 `_EnhancerLoader`
+  · 2411 `_ProcessingWorker` · 2715 `_VideoView` · 2793 `WebcamPreviewWindow`
+- 3103 `MapperDialog` · 3182 `LiveMapperDialog` · 3341 `init()` · 3390 `_apply_theme`
 
 ## face_swapper.py index (approximate lines)
 
-193 `pre_check` · 237 `get_face_swapper` · 406 `_run_swap` · 529 `_fast_paste_back` ·
-607 `swap_face` · 721 `get_faces_optimized` · 757 `apply_post_processing` ·
-845 `process_frame` · 882 `process_frame_v2` (mapped faces) · 1011 `process_frames` ·
-1128 `process_image` · 1189 `process_video` · 1211 `create_lower_mouth_mask` ·
-1402 `apply_mouth_area` · 1504 `create_face_mask` · 1600 `apply_color_transfer`
+205 `pre_check` · 260 `get_face_swapper` · 433 `_swap_aligned_face` (runs the model) ·
+521 forehead mask · 559 `_fast_paste_back` · 661 `swap_face` · 702 `_paste_swapped_face` ·
+791 `AsyncLiveSwapper` ("Smooth motion") · 904 `get_faces_optimized` ·
+940 `apply_post_processing` · 1029 `process_frame` · 1069 `process_frame_v2` (mapped
+faces) · 1203 `process_frames` · 1320 `process_image` · 1390 `process_video` ·
+1412 `create_lower_mouth_mask` · 1603 `apply_mouth_area` · 1705 `create_face_mask` ·
+1801 `apply_color_transfer`
+
+`bad_swaps` counts every swap that failed; the live worker compares it before and
+after a frame to decide whether the fallback has to be shown. Count new kinds of
+failure with `_note_failed_swap`.
 
 ## Where common edits go
 
 - **New setting:** variable in `globals.py` → row in the matching `_build_*_page`
-  (`self._switch(...)`) → save/load in `save_switch_states`/`load_switch_states` →
-  read it in the processor.
+  (`self._switch(...)`) → an on/off setting: add it to `_SAVED_SWITCHES`; others:
+  save/load in `save_switch_states`/`load_switch_states`, and check what was read →
+  read it in the processor. If file jobs read it, its card or page belongs in
+  `_file_settings`.
 - **Look and feel:** colors and QSS in `ui_theme.py`; widgets in `ui_widgets.py`.
 - **Swap quality, blending, mouth mask:** `face_swapper.py`. Occlusion: `face_occluder.py`.
 - **New model:** add URL and size in `model_downloader.py`. To ship it with the
@@ -118,6 +138,11 @@ venv\Scripts\python tools\check_footage.py      # swap on real footage (~10 min)
 
 - Tests pass when the last line is `OK`. `test_launcher` can crash Python at exit
   after passing; ignore the exit code. `tests/` has no `__init__.py`: use `-s tests` only.
+- Run the test files side by side, a few at a time (`-p test_window.py`), and nothing
+  else on the GPU beside `check_footage.py`: each run takes about 6 GB.
+- Scripts that build `MainWindow` or call `save_switch_states` must first point
+  `ui.SETTINGS_FILE` at a temporary file. Otherwise they overwrite the owner's settings.
+- GPU scripts outside the app: `import run` first (it registers the NVIDIA DLLs).
 - Lint: ruff, rules in `pyproject.toml` (CI: `.github/workflows/ruff.yml`).
 - Release: `/release 1.0.1` in Claude Code, or `tools\release.ps1` (RELEASING.md).
 

@@ -116,6 +116,8 @@ def _child(mode, video, face, out_path):
                     out = processed_q.get(timeout=0.05)
                     break
                 except queue.Empty:
+                    if worker.isFinished():
+                        raise RuntimeError(f"live mode ended at frame {i}")
                     app.processEvents()
             # Lockstep: a swap the model returned NaN for belongs to this frame.
             if face_swapper.bad_swaps != bad_swaps:

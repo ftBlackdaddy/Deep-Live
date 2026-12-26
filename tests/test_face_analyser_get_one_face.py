@@ -38,7 +38,8 @@ def _install_import_stubs():
     sys.modules["modules.utilities"] = types.SimpleNamespace(
         get_temp_directory_path=lambda path: path,
         create_temp=lambda path: None,
-        extract_frames=lambda path: None,
+        extract_frames=lambda path, fps: None,
+        output_fps=lambda path: 30.0,
         clean_temp=lambda path: None,
         get_temp_frame_paths=lambda path: [],
     )

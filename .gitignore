@@ -25,6 +25,7 @@ models/DMDNet.pth
 faceswap/
 .vscode/
 switch_states.json
+switch_states.json.tmp
 /models/*
 !/models/instructions.txt
 install.bat

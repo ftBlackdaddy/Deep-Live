@@ -26,8 +26,9 @@ except ImportError:
 import modules.globals
 import modules.metadata
 import modules.ui as ui
+from modules import file_job
 from modules.processors.frame.core import get_frame_processors_modules, process_video_in_memory
-from modules.utilities import has_image_extension, is_image, is_video, detect_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path
+from modules.utilities import has_image_extension, output_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path
 
 if HAS_TORCH and 'ROCMExecutionProvider' in modules.globals.execution_providers:
     del torch
@@ -214,46 +215,79 @@ def update_status(message: str, scope: str = 'DLC.CORE') -> None:
     if not modules.globals.headless:
         ui.update_status(message)
 
-def start() -> None:
-    """Start processing with performance monitoring."""
-    import time
-    
-    start_time = time.time()
-    
-    for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-        if not frame_processor.pre_start():
-            return
-    update_status('Processing...')
-    
-    # process image to image
-    if has_image_extension(modules.globals.target_path):
-        if modules.globals.nsfw_filter and ui.check_and_ignore_nsfw(modules.globals.target_path, destroy):
-            return
-        try:
-            shutil.copy2(modules.globals.target_path, modules.globals.output_path)
-        except Exception as e:
-            print("Error copying file:", str(e))
-        for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-            update_status('Progressing...', frame_processor.NAME)
-            frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
-            release_resources()
-        if is_image(modules.globals.target_path):
-            elapsed = time.time() - start_time
-            update_status(f'Processing to image succeed! (Time: {elapsed:.2f}s)')
-        else:
-            update_status('Processing to image failed!')
-        return
-    
-    # process image to videos
-    if modules.globals.nsfw_filter and ui.check_and_ignore_nsfw(modules.globals.target_path, destroy):
-        return
+def _same_file(first: str, second: str) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:  # one of them doesn't exist
+        return False
 
-    # Detect FPS early (needed by both pipelines)
-    if modules.globals.keep_fps:
-        update_status('Detecting fps...')
-        fps = detect_fps(modules.globals.target_path)
-    else:
-        fps = 30.0
+
+def _failed_swaps(frame_processors) -> int:
+    """Swaps that failed so far (face_swapper counts them)."""
+    return sum(getattr(frame_processor, 'bad_swaps', 0) for frame_processor in frame_processors)
+
+
+def start() -> bool:
+    """Run the image or video job the settings describe. True if the output
+    was written; otherwise the status line says why not. Also safe to call off
+    the UI thread (file_job carries progress and Cancel)."""
+    try:
+        return _process_target()
+    except file_job.Cancelled:
+        clean_temp(modules.globals.target_path)
+        update_status('Cancelled.')
+        return False
+    except Exception:
+        clean_temp(modules.globals.target_path)
+        raise
+
+
+def _process_target() -> bool:
+    import time
+
+    start_time = time.time()
+    source_path = modules.globals.source_path  # another face may be picked meanwhile
+    target_path = modules.globals.target_path
+    output_path = modules.globals.output_path
+
+    if output_path and _same_file(target_path, output_path):
+        update_status('Pick another name for the output: that one would replace the original file.')
+        return False
+    frame_processors = list(get_frame_processors_modules(modules.globals.frame_processors))
+    for frame_processor in frame_processors:
+        if not frame_processor.pre_start():
+            return False
+    update_status('Processing...')
+
+    # process image to image
+    if has_image_extension(target_path):
+        if modules.globals.nsfw_filter and ui.check_and_ignore_nsfw(target_path, destroy):
+            return False
+        input_path = target_path
+        for frame_processor in frame_processors:
+            file_job.check()
+            update_status('Processing...', frame_processor.NAME)
+            done = frame_processor.process_image(source_path, input_path, output_path)
+            release_resources()
+            if done:
+                input_path = output_path
+            elif input_path == target_path:
+                return False  # the processor said why
+            else:
+                update_status(f'Image saved, but without {frame_processor.NAME} (see the log).')
+                return True
+        update_status(f'Image saved in {time.time() - start_time:.1f}s: {output_path}')
+        return True
+
+    # process image to videos
+    if modules.globals.nsfw_filter and ui.check_and_ignore_nsfw(target_path, destroy):
+        return False
+
+    # Mapped faces belong to frames taken at a certain rate: use that rate
+    # again, even if "Keep original FPS" was switched since.
+    mapped_fps = modules.globals.mapped_fps if modules.globals.map_faces else None
+    fps = mapped_fps or output_fps(target_path)
+    failed_before = _failed_swaps(frame_processors)
 
     video_created = False
 
@@ -266,7 +300,7 @@ def start() -> None:
 
         processing_start = time.time()
         video_created = process_video_in_memory(
-            modules.globals.source_path,
+            source_path,
             modules.globals.target_path,
             fps,
         )
@@ -284,17 +318,25 @@ def start() -> None:
         extraction_start = time.time()
         create_temp(modules.globals.target_path)
         update_status('Extracting frames...')
-        extract_frames(modules.globals.target_path)
+        if extract_frames(modules.globals.target_path, fps) is False:
+            update_status("Could not extract the video's frames. Is the disk full? (see the log)")
+            clean_temp(modules.globals.target_path)
+            return False
         extraction_time = time.time() - extraction_start
+        print(f'[DLC.CORE] Frames extracted in {extraction_time:.2f}s')
 
         temp_frame_paths = get_temp_frame_paths(modules.globals.target_path)
         total_frames = len(temp_frame_paths)
+        if not total_frames:
+            update_status('Could not read any frames from this video.')
+            clean_temp(modules.globals.target_path)
+            return False
         update_status(f'Processing {total_frames} frames with {modules.globals.execution_threads} threads...')
 
         processing_start = time.time()
-        for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-            update_status('Progressing...', frame_processor.NAME)
-            frame_processor.process_video(modules.globals.source_path, temp_frame_paths)
+        for frame_processor in frame_processors:
+            update_status('Processing...', frame_processor.NAME)
+            frame_processor.process_video(source_path, temp_frame_paths)
             release_resources()
         processing_time = time.time() - processing_start
         fps_processing = total_frames / processing_time if processing_time > 0 else 0
@@ -310,26 +352,29 @@ def start() -> None:
     if not video_created:
         update_status('Video encoding failed. No temporary output video was created.')
         clean_temp(modules.globals.target_path)
-        return
-    
+        return False
+
     # handle audio
+    notes = []
     if modules.globals.keep_audio:
-        if modules.globals.keep_fps:
-            update_status('Restoring audio...')
-        else:
-            update_status('Restoring audio might cause issues as fps are not kept...')
-        restore_audio(modules.globals.target_path, modules.globals.output_path)
+        update_status('Restoring audio...')
+        if restore_audio(target_path, output_path) is False:
+            notes.append('the sound could not be added')
     else:
-        move_temp(modules.globals.target_path, modules.globals.output_path)
-    
+        move_temp(target_path, output_path)
+
     # clean and validate
-    clean_temp(modules.globals.target_path)
-    
-    total_time = time.time() - start_time
-    if is_video(modules.globals.target_path) and modules.globals.output_path and os.path.isfile(modules.globals.output_path):
-        update_status(f'Video processing succeeded! Total time: {total_time:.2f}s')
-    else:
+    clean_temp(target_path)
+
+    if not (output_path and os.path.isfile(output_path)):
         update_status('Processing to video failed!')
+        return False
+    failed = _failed_swaps(frame_processors) - failed_before
+    if failed:
+        notes.append(f'{failed} face swaps failed')
+    note = f" ({', '.join(notes)}, see the log)" if notes else ''
+    update_status(f'Video saved in {time.time() - start_time:.1f}s{note}: {output_path}')
+    return True
 
 
 def destroy(to_quit=True) -> None:

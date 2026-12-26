@@ -55,12 +55,12 @@ def _patched_core_import_stubs(calls, pipe_result=False):
             has_image_extension=lambda _path: False,
             is_image=lambda _path: False,
             is_video=lambda _path: True,
-            detect_fps=lambda _path: 24.0,
+            output_fps=lambda _path: 30.0,
             create_video=lambda target_path, fps: calls.append(
                 ("create_video", target_path, fps)
             )
             or True,
-            extract_frames=lambda target_path: calls.append(
+            extract_frames=lambda target_path, _fps: calls.append(
                 ("extract_frames", target_path)
             ),
             get_temp_frame_paths=lambda target_path: [f"{target_path}/0001.png"],
@@ -89,6 +89,7 @@ def _configure_video_run(core, *, map_faces):
     core.modules.globals.keep_audio = False
     core.modules.globals.keep_frames = False
     core.modules.globals.map_faces = map_faces
+    core.modules.globals.mapped_fps = None
     core.modules.globals.nsfw_filter = False
     core.modules.globals.execution_threads = 1
     core.modules.globals.execution_providers = ["CPUExecutionProvider"]
